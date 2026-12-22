@@ -1,4 +1,4 @@
-// 自测，不进正式程序。line：框线和右键菜单，不截屏；offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
+// 自测，不进正式程序。line：框线和右键菜单，不截屏；ball：小圆球和自动翻译开关，画面和接口都是假的；offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.IO; using System.Linq; using System.Text; using System.Text.RegularExpressions; using System.Threading; using System.Windows.Forms;
 
 static class Scene {
@@ -41,7 +41,7 @@ static class TestMain {
     static string Plain(string t) { return Regex.Replace(t.Normalize(NormalizationForm.FormKC), @"[\s「」]", ""); }
     [STAThread] static int Main(string[] a) {
         Program.Prepare(); string dir = Application.StartupPath;
-        try { if (a[0] == "live") Live(dir, false); else if (a[0] == "web") Live(dir, true); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else if (a[0] == "line") Line(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
+        try { if (a[0] == "live") Live(dir, false); else if (a[0] == "web") Live(dir, true); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else if (a[0] == "line") Line(dir); else if (a[0] == "ball") Balls(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
         File.WriteAllText(Path.Combine(dir, a[0] + ".txt"), log.ToString(), new UTF8Encoding(false)); return bad;
     }
     static void Offline(string dir) {
@@ -100,7 +100,7 @@ static class TestMain {
             v.Fit(box, scr, none); Check("抓得准：左 右 上 下 左上角 右下角", v.At(297, 1020) == 1 && v.At(1803, 1020) == 2 && v.At(1000, 897) == 4 && v.At(1000, 1153) == 8 && v.At(297, 897) == 5 && v.At(1803, 1153) == 10);
             var up = v.Area; v.Fit(box, scr, new Rectangle(300, 700, 900, 195)); Check("译文框占了上面，把手就换到下面", v.Area.Y > up.Y && v.Box == box);
         }
-        using (var v = new Bubble(new Settings())) { v.Words = "测试"; v.Fit(box, scr); using (var o = new LineProbe()) { o.Fit(box, scr, v.Area); Check("默认位置的译文框不压着框线", !v.Area.IntersectsWith(o.Area)); } Check("五个按钮都放得下 " + v.Buttons()[0], v.Buttons()[0].X >= 0); }
+        using (var v = new Bubble(new Settings())) { v.Words = "测试"; v.Fit(box, scr); using (var o = new LineProbe()) { o.Fit(box, scr, v.Area); Check("默认位置的译文框不压着框线", !v.Area.IntersectsWith(o.Area)); } Check("按钮都放得下 " + v.Buttons()[0], v.Buttons()[0].X >= 0); }
         Check("老设置里没有框线这一项时，默认显示", new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Settings>("{\"Auto\":true}").Outline);
         using (var app = new App(new Settings { Online = true })) {
             var h = app.Handle; var menu = (ContextMenuStrip)typeof(App).GetField("menu", Inner).GetValue(app); int opened = 0; menu.Opened += delegate { opened++; };
@@ -116,6 +116,71 @@ static class TestMain {
             var d = app.desk; d.StartPosition = FormStartPosition.Manual; d.Location = new Point(-4000, -4000); d.Show(); Application.DoEvents(); using (var o = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(o, new Rectangle(Point.Empty, d.Size)); o.Save(Path.Combine(dir, "desk-line.png")); }
         }
         File.Delete(Settings.Path);
+    }
+    static Bitmap Snap(Floating f, float zoom, Color back) { using (var b = f.Draw()) { var o = new Bitmap((int)(b.Width * zoom), (int)(b.Height * zoom)); using (var g = Graphics.FromImage(o)) { g.Clear(back); g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(b, 0, 0, o.Width, o.Height); } return o; } }
+    static void Balls(string dir) {
+        log.AppendLine("会话 " + System.Diagnostics.Process.GetCurrentProcess().SessionId + "（0 表示不在你的桌面上）");
+        var keys = new[] { "わずかな", "誰だ", "男は答", "通さない", "雨の音" }; string page = Scene.Pages[0], clip = null; int pics = 0, texts = 0, slow = 0, code = 200; bool rain = false; var clock = System.Diagnostics.Stopwatch.StartNew(); var js = new System.Web.Script.Serialization.JavaScriptSerializer();
+        var l = new System.Net.HttpListener(); l.Prefixes.Add("http://localhost:18476/v1/"); l.Start();
+        new Thread(() => { try { while (true) { var c = l.GetContext(); string q = new StreamReader(c.Request.InputStream, Encoding.UTF8).ReadToEnd(); bool pic = q.Contains("image_url"); string now = page; if (pic) pics++; else texts++; Thread.Sleep(slow); c.Response.StatusCode = code;
+            var o = Encoding.UTF8.GetBytes("{\"choices\":[{\"message\":{\"content\":" + js.Serialize(pic ? now : "译文" + Enumerable.Range(0, 5).OrderBy(i => q.LastIndexOf(keys[i])).Last() + "号") + "}}]}"); try { c.Response.OutputStream.Write(o, 0, o.Length); c.Response.Close(); } catch (Exception) { } } } catch (Exception) { } }) { IsBackground = true }.Start();
+        Shot.Fake = r => { using (var c = Scene.Crop(page, clock.ElapsedMilliseconds, rain)) { var b = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb); using (var g = Graphics.FromImage(b)) g.DrawImage(c, new Rectangle(0, 0, 1280, 170)); return b; } };
+        Action<int> wait = ms => { var w = System.Diagnostics.Stopwatch.StartNew(); while (w.ElapsedMilliseconds < ms) { Application.DoEvents(); Thread.Sleep(5); } };
+        var use = new Settings { Online = true, Url = "http://localhost:18476/v1", Model = "demo", Auto = false }; var main = Screen.PrimaryScreen.Bounds; var at = new Rectangle(main.X + 20, main.Y + main.Height / 2, 900, 170);
+        using (var app = new App(use)) {
+            var since = typeof(App).GetField("since", Inner); int asked = 0; Func<int> news = () => { int n = pics - asked; asked = pics; return n; }; var h = app.Handle; app.AnyFront = true; app.Clip = s => clip = s;
+            Action done = () => { var w = System.Diagnostics.Stopwatch.StartNew(); wait(60); while ((long)since.GetValue(app) >= 0 && w.ElapsedMilliseconds < 8000) wait(20); };
+            Action tap = () => { Send(app.ball, "OnMouseDown", MouseButtons.Left, new Point(9, 9)); Send(app.ball, "OnMouseUp", MouseButtons.Left, new Point(9, 9)); };
+            Action<int, int> pull = (dx, dy) => { var t = typeof(Floating); t.GetField("pressed", Inner).SetValue(app.outline, true); t.GetField("pressAt", Inner).SetValue(app.outline, Point.Empty); t.GetField("pressArea", Inner).SetValue(app.outline, app.outline.Area); t.GetField("edge", Inner).SetValue(app.outline, 0); t.GetMethod("DragTo", Inner).Invoke(app.outline, new object[] { new Point(dx, dy) }); Send(app.outline, "OnMouseUp", MouseButtons.Left, Point.Empty); };
+            Func<bool> open = () => app.bubble.Visible && app.outline.Visible, shut = () => !app.bubble.Visible && !app.outline.Visible; Func<string> seen = () => " [" + app.bubble.Words + "]";
+            app.Start(false); wait(100); Check("启动后小球就在", app.ball.Visible && shut());
+            // 自动翻译关着
+            app.Framed(at, IntPtr.Zero, true, false); wait(1500); Check("关着：框好了不翻，只提示" + seen(), news() == 0 && open() && app.bubble.Words.Contains("框好了") && app.ball.Visible);
+            tap(); Check("点小球就开始翻，圈在转，小球不消失", app.ball.Busy && app.ball.Visible); done(); Check("翻出来了，圈停了" + seen(), news() == 1 && app.bubble.Words == "译文0号" && !app.ball.Busy && open() && app.ball.Visible);
+            page = Scene.Pages[1]; wait(3000); page = Scene.Pages[2]; wait(3000); Check("关着：翻了两页，等了 6 秒，一次都没翻" + seen(), news() == 0 && app.bubble.Words == "译文0号");
+            pull(12, -8); wait(2500); Check("关着：拖了框线也不翻，译文留着" + seen(), news() == 0 && app.bubble.Words == "译文0号" && open());
+            tap(); done(); Check("字变了，点一下直接翻新的" + seen(), news() == 1 && app.bubble.Words == "译文2号" && open());
+            tap(); Check("字没变，点一下译文和框线都收起，小球还在", shut() && app.ball.Visible); wait(300);
+            tap(); Check("再点一下，旧译文马上出来" + seen(), open() && app.bubble.Words == "译文2号" && !app.ball.Busy); wait(500); Check("而且没有重新请求", news() == 0);
+            tap(); page = Scene.Pages[3]; wait(200); tap(); done(); Check("收起时翻了页，点开是新的" + seen(), news() == 1 && app.bubble.Words == "译文3号");
+            slow = 700; page = Scene.Pages[4]; wait(300); tap(); wait(200); bool busy = app.ball.Busy; tap(); Check("正在翻时点一下，停下并收起", busy && shut() && !app.ball.Busy && app.ball.Visible); wait(1800); Check("停了就不会再冒出来", shut()); slow = 0; news();
+            tap(); done(); Check("再点就重新翻，不会拿错旧译文" + seen(), news() == 1 && app.bubble.Words == "译文4号");
+            app.Redo(); done(); Check("点“重新翻译”还是会翻", news() == 1); typeof(App).GetMethod("Go", Inner).Invoke(app, null); done(); Check("按 F8 还是会翻", news() == 1);
+            page = Scene.Pages[0]; app.Framed(at, IntPtr.Zero, false, false); done(); Check("临时框一次还是会翻" + seen(), news() == 1 && app.bubble.Words == "译文0号");
+            // 复制
+            tap(); tap(); done(); news(); Action<int> press = i => { var b = app.bubble.Buttons()[i]; typeof(Bubble).GetMethod("Clicked", Inner).Invoke(app.bubble, new object[] { new Point(b.X + b.Width / 2, b.Y + b.Height / 2) }); };
+            press(3); string a = clip; press(4); Check("译文框上能复制译文和原文 " + a + " / " + clip.Replace("\r\n", "/"), a == "译文0号" && Plain(clip) == Plain(Scene.Pages[0]));
+            app.bubble.Hover = true; using (var o = Snap(app.bubble, 1, Color.FromArgb(70, 90, 80))) o.Save(Path.Combine(dir, "ball-copied.png")); clip = null; var menu = (ContextMenuStrip)typeof(App).GetField("menu", Inner).GetValue(app); Func<string, ToolStripItem> item = n => menu.Items.Cast<ToolStripItem>().First(x => x.Text == n);
+            Send(app.ball, "OnMouseDown", MouseButtons.Right, new Point(9, 9)); Send(app.ball, "OnMouseUp", MouseButtons.Right, new Point(9, 9)); Check("右键小球的菜单里有复制，能点", menu.Visible && item("复制译文").Enabled && item("复制原文").Enabled); item("复制译文").PerformClick(); wait(50); Check("菜单里复制也对", clip == "译文0号"); menu.Close(); wait(100);
+            // 自动翻译开着
+            press(0); Check("点“自动翻译”就开了，小球变蓝圈", app.set.Auto && app.ball.Auto); wait(1500); Check("打开时字没变，不多翻一次 ", news() == 0);
+            page = Scene.Pages[1]; wait(2500); int got = news(); Check("开着：翻页自动翻 " + got + seen(), got == 1 && app.bubble.Words == "译文1号"); pull(-12, 8); wait(1500); got = news(); Check("开着：拖完框线自动翻 " + got, got == 1);
+            app.Framed(at, IntPtr.Zero, true, false); done(); got = news(); Check("开着：框完自动翻 " + got, got == 1); slow = 900; page = Scene.Pages[2]; var w1 = System.Diagnostics.Stopwatch.StartNew(); while (!app.ball.Busy && w1.ElapsedMilliseconds < 4000) wait(10);
+            busy = app.ball.Busy; press(0); wait(2200); Check("自动翻到一半时关掉，马上停，旧译文不动" + seen(), busy && !app.set.Auto && !app.ball.Auto && !app.ball.Busy && app.bubble.Words == "译文1号" && !app.bubble.Dim); slow = 0; news();
+            press(0); wait(50); pull(6, 6); press(0); wait(1500); got = news(); Check("开着时拖完，没等翻就关掉，也不翻 " + got, got == 0);
+            // 下雨的画面：点小球能收起
+            rain = true; page = Scene.Pages[3]; wait(3000); tap(); done(); wait(2500); news(); tap(); done(); got = news(); Check("一直下雨，字没变，点一下也是收起（多认了 " + got + " 次字）", shut()); rain = false;
+            // 出错、关掉小球
+            code = 401; page = Scene.Pages[4]; tap(); done(); Check("出错时小球变红圈" + seen(), app.ball.Bad && !app.ball.Busy && open()); code = 200; tap(); Check("收起后不红了", shut() && !app.ball.Bad);
+            app.SetStay(false); Check("能关掉小球", !app.ball.Visible); app.Toggle(); done(); app.Toggle(); Check("关了小球，Shift+F8 照样能用，小球不冒出来", shut() && !app.ball.Visible); app.SetStay(true); Check("能再打开", app.ball.Visible);
+            // 压着原文时
+            bool real = app.Cloak(app.ball.Handle, 0x11); int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error(); app.Cloak(app.ball.Handle, 0); bool other; using (var f = new Form()) other = app.Cloak(f.Handle, 0x11); log.AppendLine("说明 这个环境里系统真能藏小球：" + real + "，能藏普通窗口：" + other + "，错误码 " + err);
+            var hid = new Dictionary<IntPtr, uint>(); app.Cloak = (p, v) => { hid[p] = v; return true; }; var shield = typeof(App).GetMethod("Shield", Inner); app.ball.Settle(new Rectangle(at.X + 100, at.Y + 30, 49, 49)); shield.Invoke(app, new object[] { at }); Check("小球压着原文，截图前会要求系统藏掉它", hid.ContainsKey(app.ball.Handle) && hid[app.ball.Handle] == 0x11);
+            app.ball.Settle(new Rectangle(at.X + 100, at.Bottom + 90, 49, 49)); shield.Invoke(app, new object[] { at }); Check("挪开就不藏了", hid[app.ball.Handle] == 0);
+            var d = app.desk; d.StartPosition = FormStartPosition.Manual; d.Location = new Point(-4000, -4000); d.Show(); wait(50); using (var o = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(o, new Rectangle(Point.Empty, d.Size)); o.Save(Path.Combine(dir, "ball-desk.png")); }
+        }
+        // 变淡、缩边
+        using (var face = Image.FromStream(typeof(App).Assembly.GetManifestResourceStream("ball.png"))) using (var ball = new Ball(new Bitmap(face))) {
+            var far = new Point(main.X + main.Width / 2, main.Bottom - 5); var home = new Rectangle(main.Right - 49, main.Y + 200, 49, 49); ball.Settle(home); long ms = 100000; Action<int, Point> run = (n, m) => { for (int i = 0; i < n; i++) ball.Step(ms += 60, m); };
+            ball.Step(ms, home.Location); run(60, far); Check("刚停手 3.6 秒，还是清楚的", ball.Shade == 255 && ball.Area == home); run(60, far); Check("闲久了变淡，缩进屏幕边一半 " + ball.Shade + " " + ball.Area.X, ball.Shade == Ball.Faint && ball.Area.X == main.Right - 24);
+            run(12, new Point(home.X - 20, home.Y + 20)); Check("鼠标靠近就回来", ball.Shade == 255 && ball.Area == home);
+            home = new Rectangle(main.X + 600, main.Y + 200, 49, 49); ball.Settle(home); ball.Step(ms, home.Location); run(150, far); Check("不贴边的只变淡，不挪地方", ball.Shade == Ball.Faint && ball.Area == home); ball.Mood(true, false, false); run(100, far); Check("正在翻时不变淡", ball.Shade == 255);
+            using (var o = new Bitmap(700, 150)) using (var g = Graphics.FromImage(o)) { g.Clear(Color.FromArgb(70, 90, 80)); int x = 10; ball.Area = new Rectangle(0, 0, 65, 65); foreach (var m in new[] { new { B = false, A = false, R = false }, new { B = false, A = true, R = false }, new { B = true, A = true, R = false }, new { B = false, A = true, R = true } }) { ball.Mood(m.B, m.A, m.R); using (var b = Snap(ball, 2, Color.FromArgb(70, 90, 80))) g.DrawImage(b, x, 10); x += 170; } o.Save(Path.Combine(dir, "ball-moods.png")); }
+        }
+        foreach (var look in new[] { new { N = "宽", W = 0, A = true }, new { N = "窄", W = 200, A = false } }) using (var v = new Bubble(new Settings { Auto = look.A, Moved = look.W > 0, W = look.W, H = 90 })) {
+            v.Words = "你来晚了！我都等了半个小时。"; v.Hover = true; v.Fit(new Rectangle(40, 700, 900, 150), new Rectangle(0, 0, 1561, 1200)); var b = v.Buttons(); Check(look.N + "的译文框：按钮放得下，不重叠 " + v.Labels.Count(x => x.Length > 0) + " 个", b[0].X >= 0 && b.Where(x => x.Width > 0).Zip(b.Where(x => x.Width > 0).Skip(1), (p, q) => p.Right <= q.X).All(x => x)); using (var o = Snap(v, 1, Color.FromArgb(70, 90, 80))) o.Save(Path.Combine(dir, look.W > 0 ? "ball-narrow.png" : "ball-wide.png")); }
+        Check("老设置里没有小球这一项时，默认一直在", js.Deserialize<Settings>("{\"Auto\":true}").Stay);
+        l.Stop(); File.Delete(Settings.Path);
     }
     static int Gap(string a, string b) { // 差几个字
         var d = new int[b.Length + 1]; for (int j = 0; j <= b.Length; j++) d[j] = j;
