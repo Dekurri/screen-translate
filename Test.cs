@@ -1,4 +1,4 @@
-// 自测，不进正式程序。line：框线和右键菜单，不截屏；ball：小圆球和自动翻译开关，画面和接口都是假的；offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
+// 自测，不进正式程序。line：框线和右键菜单，不截屏；ball：小圆球和自动翻译开关，画面和接口都是假的；text：译文的星号、分段、分数；offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.IO; using System.Linq; using System.Text; using System.Text.RegularExpressions; using System.Threading; using System.Windows.Forms;
 
 static class Scene {
@@ -41,7 +41,7 @@ static class TestMain {
     static string Plain(string t) { return Regex.Replace(t.Normalize(NormalizationForm.FormKC), @"[\s「」]", ""); }
     [STAThread] static int Main(string[] a) {
         Program.Prepare(); string dir = Application.StartupPath;
-        try { if (a[0] == "live") Live(dir, false); else if (a[0] == "web") Live(dir, true); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else if (a[0] == "line") Line(dir); else if (a[0] == "ball") Balls(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
+        try { if (a[0] == "live") Live(dir, false); else if (a[0] == "web") Live(dir, true); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else if (a[0] == "line") Line(dir); else if (a[0] == "ball") Balls(dir); else if (a[0] == "text") Words(); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
         File.WriteAllText(Path.Combine(dir, a[0] + ".txt"), log.ToString(), new UTF8Encoding(false)); return bad;
     }
     static void Offline(string dir) {
@@ -182,6 +182,17 @@ static class TestMain {
         Check("老设置里没有小球这一项时，默认一直在", js.Deserialize<Settings>("{\"Auto\":true}").Stay);
         l.Stop(); File.Delete(Settings.Path);
     }
+    static void Words() {
+        foreach (var x in new[] { "**6 结果**\n**6.1 机器翻译**\n正文|6 结果\n6.1 机器翻译\n正文", "## 小结\n正文|小结\n正文", "采用**束搜索**方法|采用束搜索方法", "***重点***：看这里|重点：看这里", "**第一行\n第二行**|第一行\n第二行", "**没有收尾|没有收尾", "* 列表一\n* 列表二|* 列表一\n* 列表二", "*sigh* 好吧|*sigh* 好吧", "2**3**4 等于多少|2**3**4 等于多少", "a * b * c|a * b * c", "#1 房间|#1 房间", "密码：****|密码：****", "没有记号|没有记号" }) { var q = x.Split('|'); string got = Engine.Bare(q[0]); Check("去排版记号 " + q[0].Replace("\n", "/") + " -> " + got.Replace("\n", "/"), got == q[1]); }
+        string p = string.Concat(Enumerable.Repeat("这是一段比较长的正文", 5)) + "。", h = "6.1 机器翻译";
+        Check("长段落之间空一行，标题挨着正文", Engine.Paragraphs(h + "\n" + p + "\n" + p + "\n" + h) == h + "\n" + p + "\n\n" + p + "\n\n" + h);
+        Check("短对话不动", Engine.Paragraphs("【花子】\n“真的吗？”\n“太好了！”") == "【花子】\n“真的吗？”\n“太好了！”"); Check("菜单不动", Engine.Paragraphs("保存\n读取\n退出") == "保存\n读取\n退出");
+        Check("一句话折成几行时，不从中间拆开", Engine.Paragraphs(p.TrimEnd('。') + "\n" + p) == p.TrimEnd('。') + "\n" + p); Check("列表不拆开", Engine.Paragraphs("1. " + p + "\n2. " + p) == "1. " + p + "\n2. " + p); Check("本来就空了行的，不会空更多", Engine.Paragraphs(p + "\n\n\n" + p) == p + "\n\n" + p && Engine.Paragraphs("短\n\n短") == "短\n\n短");
+        const string few = "It runs at a fraction of the cost.";
+        Check("看得出分数是编的", Engine.Invented(few, "成本只有四分之一。") && Engine.Invented(few, "成本只有 1/4。") && Engine.Invented(few + " Less than 1/4 the time.", "成本只有四分之一，时间不到 1/4。"));
+        Check("原文真有分数时不误伤", !Engine.Invented("Less than 1/4 the cost.", "成本不到四分之一。") && !Engine.Invented("About 25% of them left.", "约四分之一的人走了。") && !Engine.Invented("Two-thirds of them, and half of us.", "他们的三分之二，我们的二分之一。") && !Engine.Invented("ten percent", "百分之十"));
+        Check("“一小部分”“几分之一”不算编", !Engine.Invented(few, "成本只是一小部分。") && !Engine.Invented(few, "成本只有几分之一。"));
+    }
     static int Gap(string a, string b) { // 差几个字
         var d = new int[b.Length + 1]; for (int j = 0; j <= b.Length; j++) d[j] = j;
         for (int i = 1; i <= a.Length; i++) { int up = d[0]; d[0] = i; for (int j = 1; j <= b.Length; j++) { int old = d[j]; d[j] = Math.Min(Math.Min(d[j] + 1, d[j - 1] + 1), up + (a[i - 1] == b[j - 1] ? 0 : 1)); up = old; } } return d[b.Length];
@@ -235,6 +246,9 @@ static class TestMain {
         queue.Enqueue("你去哪儿？"); t = e.Translate(say, true, CancellationToken.None, true).Result; Check("点重新翻译会真的再问一次，不带旧译文", calls == 4 && t == "你去哪儿？" && !body.Contains("你要去哪里"));
         queue.Enqueue(odd); queue.Enqueue(odd); string mm = ""; try { t = e.Translate("Come back here.", true, CancellationToken.None).Result; } catch (AggregateException x) { mm = x.InnerException.Message; } Check("两次都不对就直说：" + mm, mm.Contains("没翻出来") && calls == 6);
         queue.Enqueue("回来。"); t = e.Translate("Come back now.", true, CancellationToken.None).Result; Check("怪话没有被记住", t == "回来。" && !body.Contains("被要求"));
+        const string cheap = "It runs at a fraction of the cost."; e.Forget(); calls = 0; queue.Enqueue("成本只有四分之一。"); queue.Enqueue("成本只是**一小部分**。"); t = e.Translate(cheap, false, CancellationToken.None).Result; Check("编了分数会自动重问一次，星号也去掉 " + t, t == "成本只是一小部分。" && calls == 2 && body.Contains(cheap));
+        calls = 0; queue.Enqueue("成本只有四分之一。"); queue.Enqueue("成本只有五分之一。"); t = e.Translate(cheap, false, CancellationToken.None).Result; Check("重问还是不对，就用第一次的，不会没完没了", t == "成本只有四分之一。" && calls == 2);
+        calls = 0; queue.Enqueue("成本不到四分之一。"); t = e.Translate("Less than 1/4 the cost.", false, CancellationToken.None).Result; Check("原文真有分数，不多问", calls == 1 && t == "成本不到四分之一。");
         code = 401; string m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("Key 不对会说清楚：" + m, m.Contains("Key"));
         s.Url = "http://example.com/v1"; m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("不加密的地址不发：" + m, m.Contains("https"));
         // 在线认字：把本机 Qwen 指到不存在的地址，碰一下就会报错
@@ -245,7 +259,7 @@ static class TestMain {
             s.LocalRead = false; queue.Enqueue("「……誰だ、お前は」"); z = read(pic); var sent = Regex.Match(body.Replace("\\/", "/"), "\"image_url\":\\{\"url\":\"data:image/png;base64,([^\"]+)\"");
             bool same = false; if (sent.Success) using (var ms = new MemoryStream(Convert.FromBase64String(sent.Groups[1].Value))) using (var got = new Bitmap(ms)) same = got.Size == pic.Size && got.GetPixel(120, 40) == pic.GetPixel(120, 40);
             Check("在线认字：发的就是框住的那块图，不碰 Ollama", z == "「……誰だ、お前は」" && calls == 1 && same);
-            queue.Enqueue("NONE"); z = read(pic); Check("没字的图 " + z, z.StartsWith("NoText"));
+            queue.Enqueue("**6 Results**\\n**6.1 Machine Translation**"); z = read(pic); Check("认字带出来的星号也去掉", z == "6 Results\n6.1 Machine Translation"); queue.Enqueue("NONE"); z = read(pic); Check("没字的图 " + z, z.StartsWith("NoText"));
             queue.Enqueue("抱歉，我无法查看图片。"); z = read(pic); Check("模型看不了图会说清楚 " + z, z.Contains("看不了图")); Check("正常台词不误伤", !Engine.NoEyes("I don't see him anywhere.") && !Engine.NoEyes("この画像は誰が撮ったの？"));
             code = 400; reply = "{\"error\":{\"message\":\"image not supported\"}}"; calls = 0; z = read(pic); Check("接口不收图 " + z, z.Contains("看不了图") && z.Contains("not supported") && calls == 1); reply = null;
             e.Quiet = u => true; fussy = true; code = 200; calls = 0; queue.Enqueue("あ"); z = read(pic); int once = calls; queue.Enqueue("い"); string z2 = read(pic); Check("看图不许关“思考”时，自动去掉再发，下次直接发对", z == "あ" && once == 2 && z2 == "い" && calls == 3); fussy = false; e.Quiet = Engine.NoThink;

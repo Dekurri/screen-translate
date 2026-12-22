@@ -66,6 +66,27 @@ class Engine {
         if (ja > 0 && ja * 8 >= en) return "日文";
         return en > Han.Matches(s).Count * 2 ? "英文" : "日文"; // 只有汉字的，多半是日文人名、地名
     }
+    /// 模型爱加的排版记号：**加粗**、行首的 # 标题。译文框里只会显示成一堆符号。2**3、*sigh* 这类不动
+    public static string Bare(string t) {
+        t = Regex.Replace(t, @"(?<![A-Za-z0-9*])(\*{2,3})(?=[^\s*])([^*]+?)(?<=[^\s*])\1(?![A-Za-z0-9*])", "$2");
+        t = Regex.Replace(t, @"(?m)^([ \t]*)\*\*(?=[^\s*])|(?<=[^\s*])\*\*(?=[ \t]*\r?$)", "$1"); // 跨行加粗，只剩一头的
+        return Regex.Replace(t, @"(?m)^[ \t]*#{1,6}[ \t]+(?=\S)", "").Trim();
+    }
+    /// 长文章：一段说完了，和下一段之间空一行。对话、菜单、标题这些短的不动
+    public static string Paragraphs(string t) {
+        var o = new StringBuilder(); string last = null; bool gap = false;
+        foreach (string raw in t.Replace("\r", "").Split('\n')) {
+            string s = raw.TrimEnd(); if (s.Trim().Length == 0) { gap = last != null; continue; }
+            if (last != null) o.Append(gap || Math.Max(last.Length, s.Length) >= 40 && Regex.IsMatch(last, "[。！？!?.：:][”’」』）)]*$") && !Regex.IsMatch(s, @"^\s*([-•·*–]|[(（]?\d+[)）、]|\d+\.\s)") ? "\n\n" : "\n");
+            o.Append(s); last = s; gap = false;
+        }
+        return o.ToString();
+    }
+    /// 译文里的分数比原文多，就是模型自己编的，比如把“一小部分”写成“四分之一”
+    public static bool Invented(string src, string t) {
+        int has = Regex.Matches(src, @"\d\s*[/⁄]\s*\d|[½⅓⅔¼¾⅕⅛%％]|\b(percent|per cent|half|halves|(one|two|three|four|five|six|seven|eight|nine|a)[ -](third|quarter|fourth|fifth|sixth|seventh|eighth|ninth|tenth|hundredth|thousandth)s?|quarter)\b", RegexOptions.IgnoreCase).Count;
+        return Regex.Matches(t, @"(?<![几数])分之[一二两三四五六七八九十百千\d]|\d\s*[/⁄]\s*\d|[½⅓⅔¼¾⅕⅛%％]").Count > has;
+    }
     static string Role(string lang) { return lang == "日文" ? RoleJa : string.Format(RoleOther, lang); }
     static string[] Sample(string lang) {
         return lang == "英文" ? new[] { "Emma\n\"Wait, really? Yay!\"", "艾玛\n“诶，真的吗？太好了！”" }
@@ -181,6 +202,7 @@ class Engine {
             s = await Remote(new List<object> { new Dictionary<string, object> { { "role", "user" }, { "content", parts } } }, stop, true).ConfigureAwait(false);
             if (NoEyes(s)) { if (Link != null) Link(false, Blind + "。"); throw new UserError(Blind + "。"); }
         } else { var m = Msg("user", ReadAsk); m["images"] = new[] { pic }; s = await Chat(new List<object> { m }, stop).ConfigureAwait(false); }
+        s = Bare(s);
         if (s.Length == 0 || s.Trim('「', '」', '。', '.', ' ') == "NONE") throw new NoText("这块画面里没认出文字。按 F9 可以重新框。");
         return s;
     }
@@ -207,6 +229,11 @@ class Engine {
         }
         if (Untranslated(lang, src, t)) // 去掉上文，说得更直接，再试一次
             t = await Ask(new List<object> { Msg("system", role), Msg("user", "把下面的" + lang + "翻译成简体中文，只输出中文：\n" + src) }, stop).ConfigureAwait(false);
+        if (lang == "英文" && Invented(src, t)) { // 只多问一次，还不对就用原来的
+            string t2 = await Ask(new List<object> { Msg("system", role), Msg("user", "把下面的英文翻译成简体中文，只输出中文。原文没写具体比例的地方，就译成“一小部分”“几分之一”这类说法，不要写成具体的分数：\n" + src) }, stop).ConfigureAwait(false);
+            if (t2.Length > 0 && !Invented(src, t2) && !Untranslated(lang, src, t2) && !Excuse(src, t2)) t = t2;
+        }
+        t = Paragraphs(Bare(t));
         bool open = false; t = Regex.Replace(t, "[\"“”]", m => (open = !open) ? "“" : "”"); // 模型偶尔把引号配错
         if (t.Length == 0) throw new UserError("没拿到译文，请再按一次 F8。");
         if (remember && !Untranslated(lang, src, t)) lock (history) {
