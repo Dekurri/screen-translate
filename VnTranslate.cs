@@ -86,8 +86,23 @@ class Engine {
         return (((Dictionary<string, object>)root["message"])["content"] as string ?? "").Trim();
     }
 
-    /// 在线翻译：OpenAI 兼容接口。只发文字
+    public Action<bool, string> Link; // 在线接口这次通没通。在后台线程里调用
     async Task<string> Remote(List<object> messages, CancellationToken stop) {
+        string which = set.Url + "\n" + set.Model + "\n" + set.Lock, name = set.Model; var t = System.Diagnostics.Stopwatch.StartNew();
+        Action<bool, string> tell = (ok, s) => { if (Link != null && which == set.Url + "\n" + set.Model + "\n" + set.Lock) Link(ok, s); }; // 中途改了设置，旧结果就不算数
+        try { string s = await Send(messages, stop).ConfigureAwait(false); tell(true, name + " · " + t.ElapsedMilliseconds + " 毫秒"); return s; }
+        catch (UserError e) { tell(false, e.Message); throw; }
+    }
+    /// 接口自己给的出错原因，截短，并去掉可能带出来的 Key
+    static string Why(JavaScriptSerializer js, string text, string key) {
+        try {
+            object e = js.Deserialize<Dictionary<string, object>>(text)["error"]; var d = e as Dictionary<string, object>;
+            string s = Regex.Replace((d != null ? d["message"] : e) as string ?? "", "\\s+", " ").Trim(); if (key.Length > 0) s = s.Replace(key, "***");
+            return s.Length == 0 ? "" : "：" + (s.Length > 70 ? s.Substring(0, 70) + "…" : s);
+        } catch (Exception) { return ""; }
+    }
+    /// 在线翻译：OpenAI 兼容接口。只发文字
+    async Task<string> Send(List<object> messages, CancellationToken stop) {
         string url = set.Url.TrimEnd('/'), key = set.GetKey(); Uri to;
         if (url.Length == 0 || set.Model.Length == 0) throw new UserError("在线翻译还没填好接口地址和模型名。");
         if (!url.EndsWith("/chat/completions")) url += "/chat/completions";
@@ -99,15 +114,21 @@ class Engine {
         catch (HttpRequestException) { throw new UserError("连不上在线接口，检查一下网络和接口地址。"); }
         catch (TaskCanceledException) { if (stop.IsCancellationRequested) throw; throw new UserError("在线接口太久没回应。"); }
         if (code == 401 || code == 403) throw new UserError("在线接口不认这个 Key（" + code + "）。");
-        if (code == 404) throw new UserError("在线接口说找不到，检查接口地址和模型名（404）。");
+        if (code == 404) throw new UserError("在线接口说找不到，检查接口地址和模型名（404）" + Why(js, text, key));
         if (code == 429) throw new UserError("在线接口说请求太多或额度不够（429）。");
-        if (code < 200 || code > 299) throw new UserError("在线接口出错了（" + code + "）。");
+        if (code < 200 || code > 299) throw new UserError("在线接口出错了（" + code + "）" + Why(js, text, key));
         try {
             var c = (Dictionary<string, object>)((ArrayList)js.Deserialize<Dictionary<string, object>>(text)["choices"])[0];
             return Regex.Replace(((Dictionary<string, object>)c["message"])["content"] as string ?? "", "<think>.*?</think>", "", RegexOptions.Singleline).Trim();
         } catch (Exception) { throw new UserError("在线接口的回答看不懂，可能不是 OpenAI 兼容接口。"); }
     }
     Task<string> Ask(List<object> m, CancellationToken stop) { return set.Online ? Remote(m, stop) : Chat(m, stop); }
+
+    /// 设置窗口里试一句：不带上文，也不用记住的旧译文，每次都真的去问
+    public async Task<string> Try(string src) {
+        string t = await Ask(new List<object> { Msg("system", Role), Msg("user", src) }, CancellationToken.None).ConfigureAwait(false);
+        if (t.Length == 0) throw new UserError("接口有回应，但没给译文。换个模型试试。"); return t;
+    }
 
     /// 提前把模型装进显存，第一句就不用等
     public Task Warm() { return Chat(new List<object>(), CancellationToken.None); }
@@ -481,7 +502,7 @@ class Picker : Form {
 /// 设置窗口：打开程序先看到它，关掉后只剩悬浮窗
 class Desk : Form {
     readonly App app; readonly Settings set; readonly float k; readonly PictureBox view = new PictureBox(); readonly Bubble sample; bool filling;
-    readonly CheckBox auto = new CheckBox(); readonly TrackBar alpha = new TrackBar(), size = new TrackBar(); readonly Label alphaText = new Label(), sizeText = new Label(), state = new Label(), said = new Label();
+    readonly CheckBox auto = new CheckBox(); readonly TrackBar alpha = new TrackBar(), size = new TrackBar(); readonly Label alphaText = new Label(), sizeText = new Label(), state = new Label(), link = new Label(), said = new Label();
     readonly RadioButton local = new RadioButton(), online = new RadioButton(); readonly TextBox url = new TextBox(), model = new TextBox(), key = new TextBox(); readonly Button test = new Button();
     static readonly Color Ink = Color.FromArgb(32, 36, 44), Soft = Color.FromArgb(105, 112, 125), Blue = Color.FromArgb(47, 111, 190), Page = Color.FromArgb(244, 246, 249);
 
@@ -489,7 +510,7 @@ class Desk : Form {
         app = a; set = a.set; using (var g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96f;
         sample = new Bubble(set) { Words = "“……你终于来了。” 他抬起头，雨水顺着脸颊滑落。" };
         Text = "截图翻译"; AutoScaleMode = AutoScaleMode.None; Font = new Font("Microsoft YaHei UI", 13 * k, GraphicsUnit.Pixel); BackColor = Page; ForeColor = Ink;
-        FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; StartPosition = FormStartPosition.CenterScreen; ClientSize = S(560, 742);
+        FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; StartPosition = FormStartPosition.CenterScreen; ClientSize = S(560, 764);
         if (icon != null) { Icon = App.SmallIcon(32); Controls.Add(new PictureBox { Image = icon, SizeMode = PictureBoxSizeMode.Zoom, Bounds = R(20, 14, 46, 46) }); }
         Put(this, new Label { Text = "截图翻译", Font = new Font(Font.FontFamily, 20 * k, FontStyle.Bold, GraphicsUnit.Pixel) }, 76, 12, 200, 30);
         state.ForeColor = Soft; Put(this, state, 77, 41, 460, 22);
@@ -508,21 +529,33 @@ class Desk : Form {
         var home = new Button { Text = "位置和大小恢复默认" }; Plain(home); Put(look, home, 332, 262, 172, 32); home.Click += delegate { set.Moved = false; Changed(); };
         Put(look, new Label { Text = "位置和大小直接在悬浮窗上拖、拉边就行，会自动记住。", ForeColor = Soft }, 16, 294, 488, 20);
 
-        var from = Card("谁来翻译", 456, 232);
+        var from = Card("谁来翻译", 456, 254);
         local.Text = "本机 Qwen（不联网，免费）"; Put(from, local, 18, 36, 230, 26); online.Text = "在线大模型 API（可选）"; Put(from, online, 262, 36, 230, 26);
-        online.CheckedChanged += delegate { if (!filling) { set.Online = online.Checked; set.Save(); } Lights(); };
+        online.CheckedChanged += delegate { if (!filling) { set.Online = online.Checked; set.Save(); Untested(); } Lights(); };
         Field(from, "接口地址", url, 70); Field(from, "模型名", model, 104); Field(from, "Key", key, 138); key.UseSystemPasswordChar = true;
         EventHandler keep = delegate { if (filling) return; set.Url = url.Text.Trim(); set.Model = model.Text.Trim(); set.SetKey(key.Text.Trim()); set.Save(); };
         url.Leave += keep; model.Leave += keep; key.Leave += keep; Deactivate += keep; FormClosing += (o, e) => keep(o, e);
-        test.Text = "试译一句"; Plain(test); Put(from, test, 404, 170, 100, 32); test.Click += async delegate { keep(null, null); test.Enabled = false; said.ForeColor = Soft; said.Text = "正在试…"; string r = await app.TryOut(); if (IsDisposed) return; said.Text = r; test.Enabled = true; };
-        said.ForeColor = Soft; Put(from, said, 16, 168, 380, 38);
-        Put(from, new Label { Text = "认字始终在本机。用在线 API 时，会发送原文和前几句对话，不发截图。", ForeColor = Soft }, 16, 208, 488, 20);
+        EventHandler typed = delegate { if (!filling) Untested(); }; url.TextChanged += typed; model.TextChanged += typed; key.TextChanged += typed;
+        Plain(test); Put(from, test, 404, 168, 100, 28); test.Click += async delegate { keep(null, null); await Check(); };
+        link.Font = new Font(Font, FontStyle.Bold); link.AutoEllipsis = true; Put(from, link, 16, 169, 380, 22); said.ForeColor = Soft; Put(from, said, 16, 198, 488, 34);
+        Put(from, new Label { Text = "认字始终在本机。用在线 API 时，会发送原文和前几句对话，不发截图。", ForeColor = Soft }, 16, 232, 488, 20);
 
-        Put(this, new Label { Text = "F8 立即翻一次    Shift+F9 临时框一次    关掉这个窗口不会退出", ForeColor = Soft }, 20, 704, 420, 22);
-        var quit = new Button { Text = "退出程序" }; Plain(quit); Put(this, quit, 446, 698, 94, 32); quit.Click += delegate { keep(null, null); app.Close(); };
+        Put(this, new Label { Text = "F8 立即翻一次    Shift+F9 临时框一次    关掉这个窗口不会退出", ForeColor = Soft }, 20, 726, 420, 22);
+        var quit = new Button { Text = "退出程序" }; Plain(quit); Put(this, quit, 446, 720, 94, 32); quit.Click += delegate { keep(null, null); app.Close(); };
         FormClosing += (o, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
-        Activated += delegate { Fill(); }; Fill();
+        Activated += delegate { Fill(); }; Fill(); Untested();
     }
+    /// 在线接口的状态：灰=没测，绿=通，红=没通。平时翻译也会更新它
+    void Untested() { link.ForeColor = Soft; link.Text = online.Checked ? "○ 在线接口还没测过" : ""; said.Text = ""; }
+    public void Linked(bool ok, string t) {
+        if (!set.Online) return;
+        link.ForeColor = ok ? Color.FromArgb(28, 132, 78) : Color.FromArgb(196, 52, 46); link.Text = ok ? "● 已连通 · " + t : "● 没通"; said.Text = ok ? "" : t;
+    }
+    public async Task Check() {
+        test.Enabled = false; if (set.Online) { link.ForeColor = Soft; link.Text = "○ 正在连接…"; said.Text = ""; } else said.Text = "正在试…";
+        string r = await app.TryOut(); if (IsDisposed) return; said.Text = r; test.Enabled = true;
+    }
+    public string LinkText { get { return link.Text + "\n" + said.Text; } }
     Size S(int w, int h) { return new Size((int)(w * k), (int)(h * k)); }
     Rectangle R(int x, int y, int w, int h) { return new Rectangle((int)(x * k), (int)(y * k), (int)(w * k), (int)(h * k)); }
     void Put(Control on, Control c, int x, int y, int w, int h) { c.Bounds = R(x, y, w, h); var l = c as Label; if (l != null) { l.AutoSize = false; l.TextAlign = h > 30 ? ContentAlignment.TopLeft : ContentAlignment.MiddleLeft; l.BackColor = Color.Transparent; } on.Controls.Add(c); }
@@ -535,7 +568,7 @@ class Desk : Form {
     static void Plain(Button b) { b.FlatStyle = FlatStyle.Flat; b.FlatAppearance.BorderColor = Color.FromArgb(200, 206, 216); b.BackColor = Color.White; b.Cursor = Cursors.Hand; }
     void Slider(Control on, string name, TrackBar t, Label val, int y, int lo, int hi) { Put(on, new Label { Text = name }, 16, y, 76, 26); t.AutoSize = false; t.TickStyle = TickStyle.None; t.Minimum = lo; t.Maximum = hi; t.LargeChange = 10; t.BackColor = Color.White; Put(on, t, 88, y, 350, 30); Put(on, val, 446, y, 58, 26); }
     void Field(Control on, string name, TextBox t, int y) { Put(on, new Label { Text = name }, 16, y, 76, 26); t.BorderStyle = BorderStyle.FixedSingle; Put(on, t, 96, y, 408, 26); }
-    void Lights() { url.Enabled = model.Enabled = key.Enabled = online.Checked; }
+    void Lights() { test.Text = online.Checked ? "测试连接" : "试译一句"; url.Enabled = model.Enabled = key.Enabled = online.Checked; }
     void Changed() { Fill(); app.Restyle(false); }
     public void Fill() {
         filling = true;
@@ -573,10 +606,11 @@ class App : Form {
         bubble.Dropped += Remember;
         bubble.Pressed += b => { if (b == 0) SetAuto(!set.Auto); else if (b == 1) Pick(true); else if (b == 2) OpenMenu(bubble.UnderStyle); else Collapse(); };
         tick.Tick += delegate { Watch(); }; desk = new Desk(this, LoadPicture());
+        engine.Link = (ok, t) => { try { if (IsHandleCreated) BeginInvoke((Action)(() => { if (!desk.IsDisposed) desk.Linked(ok, t); })); } catch (InvalidOperationException) { } };
     }
     public void OpenDesk() { desk.Fill(); desk.Show(); if (desk.WindowState == FormWindowState.Minimized) desk.WindowState = FormWindowState.Normal; desk.Activate(); }
     public async Task<string> TryOut() {
-        try { return "おはよう、よく眠れた？\n→ " + await engine.Translate("おはよう、よく眠れた？", false, CancellationToken.None); } catch (UserError e) { return e.Message; } catch (Exception e) { return "出错了：" + e.Message; }
+        try { return "おはよう、よく眠れた？ → " + await engine.Try("おはよう、よく眠れた？"); } catch (UserError e) { return e.Message; } catch (Exception e) { return "出错了：" + e.Message; }
     }
     public static Color Rgb(int v) { return Color.FromArgb(unchecked((int)0xFF000000) | v); }
     public static readonly KeyValuePair<string, int>[] Colors = { P("深灰（默认）", 0x1C1E26), P("纯黑", 0x000000), P("深蓝", 0x14284B), P("酒红", 0x4A1624), P("米黄", 0xF6ECD2), P("白色", 0xFFFFFF) };

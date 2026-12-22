@@ -77,10 +77,10 @@ static class TestMain {
         }
     }
     static void Api(string dir) {
-        string path = null, auth = null, body = null; int code = 200;
+        string path = null, auth = null, body = null, reply = null; int code = 200;
         var l = new System.Net.HttpListener(); l.Prefixes.Add("http://localhost:18473/v1/"); l.Start();
         var th = new Thread(() => { try { while (true) { var c = l.GetContext(); path = c.Request.Url.AbsolutePath; auth = c.Request.Headers["Authorization"]; body = new StreamReader(c.Request.InputStream, Encoding.UTF8).ReadToEnd();
-            c.Response.StatusCode = code; var o = Encoding.UTF8.GetBytes("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"<think>x</think>早上好，睡得好吗？\"}}]}"); c.Response.OutputStream.Write(o, 0, o.Length); c.Response.Close(); } } catch (Exception) { } }) { IsBackground = true }; th.Start();
+            c.Response.StatusCode = code; var o = Encoding.UTF8.GetBytes(reply ?? "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"<think>x</think>早上好，睡得好吗？\"}}]}"); c.Response.OutputStream.Write(o, 0, o.Length); c.Response.Close(); } } catch (Exception) { } }) { IsBackground = true }; th.Start();
         var s = new Settings { Online = true, Url = "http://localhost:18473/v1/", Model = "demo" }; s.SetKey("test-key-123");
         Check("Key 加密保存", s.GetKey() == "test-key-123" && !new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(s).Contains("test-key-123"));
         s.Save(); var back = Settings.Load(); Check("设置存得下、读得回", back.Online && back.Url == s.Url && back.GetKey() == "test-key-123"); File.Delete(Settings.Path);
@@ -89,7 +89,23 @@ static class TestMain {
         Check("在线翻译：只发文字不发图", body.Contains("demo") && !body.Contains("images") && !body.Contains("image_url"));
         code = 401; string m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("Key 不对会说清楚：" + m, m.Contains("Key"));
         s.Url = "http://example.com/v1"; m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("不加密的地址不发：" + m, m.Contains("https"));
-        l.Stop();
+        // 设置窗口里的连接状态
+        s.Url = "http://localhost:18473/v1"; code = 200;
+        using (var app = new App(s)) { var h = app.Handle; var d = app.desk; d.StartPosition = FormStartPosition.Manual; d.Location = new Point(-4000, -4000); d.Show(); Application.DoEvents();
+            Func<string> press = () => { path = null; var job = d.Check(); var w = System.Diagnostics.Stopwatch.StartNew(); while (!job.IsCompleted && w.ElapsedMilliseconds < 20000) { Application.DoEvents(); Thread.Sleep(10); } Application.DoEvents(); return d.LinkText.Replace("\n", " | "); };
+            Action<string> snap = f => { using (var o = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(o, new Rectangle(Point.Empty, d.Size)); o.Save(Path.Combine(dir, f)); } };
+            Check("一开始是没测过 " + d.LinkText, d.LinkText.Contains("还没测过"));
+            string r = press(); Check("通了会写明 " + r, r.Contains("● 已连通 · demo") && r.Contains("早上好") && path != null); snap("desk-ok.png");
+            r = press(); Check("再点一次是真的又去问了", r.Contains("已连通") && path != null);
+            code = 401; r = press(); Check("Key 不对 " + r, r.Contains("● 没通") && r.Contains("Key") && !r.Contains("已连通")); snap("desk-bad.png");
+            code = 400; reply = "{\"error\":{\"message\":\"Model demo not exist, key test-key-123\"}}"; r = press(); Check("带上接口说的原因，不漏 Key " + r, r.Contains("not exist") && !r.Contains("test-key-123"));
+            code = 200; reply = "<html>hi</html>"; r = press(); Check("地址填成网页 " + r, r.Contains("● 没通") && r.Contains("看不懂"));
+            reply = "{\"choices\":[{\"message\":{\"content\":\"\"}}]}"; r = press(); Check("有回应但没译文 " + r, r.Contains("没给译文")); reply = null;
+            s.Url = "http://localhost:18474/v1"; r = press(); Check("连不上 " + r, r.Contains("● 没通") && r.Contains("连不上"));
+            s.Url = ""; r = press(); Check("没填地址 " + r, r.Contains("● 没通") && r.Contains("还没填好")); s.Url = "http://localhost:18473/v1";
+            r = press(); foreach (Control c in d.Controls) foreach (Control b in c.Controls) if (b is TextBox && b.Text == "demo") b.Text = "demo2"; Check("改了模型名就变回没测过 " + d.LinkText, r.Contains("已连通") && d.LinkText.Contains("还没测过"));
+        }
+        File.Delete(Settings.Path); l.Stop();
         using (var app = new App(new Settings())) { var d = app.desk; d.Tell("本机 Qwen 已就绪"); d.StartPosition = FormStartPosition.Manual; d.Location = new Point(-4000, -4000); d.Show(); Application.DoEvents();
             using (var o = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(o, new Rectangle(Point.Empty, d.Size)); o.Save(Path.Combine(dir, "desk.png")); } Check("设置窗口能打开 " + d.Size, true);
             using (var o = new Bitmap(420, 120)) using (var g = Graphics.FromImage(o)) { g.Clear(Color.FromArgb(70, 90, 80)); int x = 10; foreach (int n in new[] { 16, 20, 24, 32, 48 }) using (var ic = App.SmallIcon(n)) { Check("图标尺寸 " + n, ic.Width == n); g.DrawIcon(ic, x, 10); x += n + 12; } app.ball.Area = new Rectangle(0, 0, 65, 65); using (var bb = app.ball.Draw()) g.DrawImage(bb, 260, 10); o.Save(Path.Combine(dir, "icons.png")); } }
