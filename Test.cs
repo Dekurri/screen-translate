@@ -1,4 +1,4 @@
-// 自测，不进正式程序。offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
+// 自测，不进正式程序。line：框线和右键菜单，不截屏；offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.IO; using System.Linq; using System.Text; using System.Text.RegularExpressions; using System.Threading; using System.Windows.Forms;
 
 static class Scene {
@@ -31,13 +31,17 @@ class Probe : Bubble {
     public Probe(Settings s) : base(s) { }
     public void Drag(int side, int dx, int dy) { pressed = true; pressAt = Point.Empty; pressArea = Area; edge = side; DragTo(new Point(dx, dy)); pressed = dragging = false; }
 }
+class LineProbe : Outline {
+    public void Drag(int side, int dx, int dy) { pressed = true; pressAt = Point.Empty; pressArea = Area; edge = side; DragTo(new Point(dx, dy)); pressed = dragging = false; }
+    public int At(int x, int y) { return EdgeAt(new Point(x - Area.X, y - Area.Y)); }
+}
 static class TestMain {
     static readonly StringBuilder log = new StringBuilder(); static int bad;
     static void Check(string n, bool ok) { log.AppendLine((ok ? "通过 " : "失败 ") + n); if (!ok) bad++; }
     static string Plain(string t) { return Regex.Replace(t.Normalize(NormalizationForm.FormKC), @"[\s「」]", ""); }
     [STAThread] static int Main(string[] a) {
         Program.Prepare(); string dir = Application.StartupPath;
-        try { if (a[0] == "live") Live(dir, false); else if (a[0] == "web") Live(dir, true); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
+        try { if (a[0] == "live") Live(dir, false); else if (a[0] == "web") Live(dir, true); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else if (a[0] == "line") Line(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
         File.WriteAllText(Path.Combine(dir, a[0] + ".txt"), log.ToString(), new UTF8Encoding(false)); return bad;
     }
     static void Offline(string dir) {
@@ -75,6 +79,43 @@ static class TestMain {
             var t0 = System.Diagnostics.Stopwatch.StartNew(); string s = eng.Read(c, CancellationToken.None).Result, t = eng.Translate(s, true, CancellationToken.None).Result;
             Check("真游戏截图认字 " + t0.ElapsedMilliseconds + "ms " + s.Replace("\n", "/") + " -> " + t, Plain(s) == Plain(Scene.Pages[0]));
         }
+    }
+    const System.Reflection.BindingFlags Inner = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+    static void Send(Control c, string what, MouseButtons b, Point p) { c.GetType().GetMethod(what, Inner).Invoke(c, new object[] { new MouseEventArgs(b, 1, p.X, p.Y, 0) }); }
+    static void Line(string dir) {
+        var scr = new Rectangle(0, 0, 2560, 1440); var none = new Rectangle(-900, -900, 10, 10); int shot = 0;
+        foreach (var x in new[] { new { N = "普通", R = new Rectangle(300, 900, 1500, 250), Clean = true }, new { N = "很小", R = new Rectangle(900, 700, 24, 14), Clean = true }, new { N = "贴左下角", R = new Rectangle(0, 1100, 900, 340), Clean = false }, new { N = "贴顶", R = new Rectangle(500, 0, 900, 200), Clean = false }, new { N = "整个屏幕", R = scr, Clean = false } })
+            using (var v = new LineProbe()) {
+                v.Fit(x.R, scr, none); Check(x.N + "：框线围住的就是原文框 " + v.Box, v.Box == x.R); Check(x.N + "：框线不出屏幕 " + v.Area, x.N == "很小" || scr.Contains(v.Area));
+                using (var b = v.Draw()) { b.Save(Path.Combine(dir, "line" + shot++ + ".png")); int dirty = 0; for (int yy = x.R.Top; yy < x.R.Bottom; yy += 3) for (int xx = x.R.Left; xx < x.R.Right; xx += 3) if (b.GetPixel(xx - v.Area.X, yy - v.Area.Y).A != 0) dirty++;
+                    if (x.Clean) Check(x.N + "：线没画进原文里", dirty == 0 && !v.Touches(x.R)); else Check(x.N + "：贴边时知道自己压着原文", v.Touches(x.R));
+                    Check(x.N + "：中间是空的，鼠标点得到后面", x.R.Width < 100 || b.GetPixel(b.Width / 2, x.R.Y + x.R.Height / 2 - v.Area.Y).A == 0); }
+            }
+        var box = new Rectangle(300, 900, 1500, 250);
+        using (var v = new LineProbe()) {
+            v.Fit(box, scr, none); v.Drag(0, 40, -70); Check("拖把手能挪位置，大小不变", v.Box == new Rectangle(340, 830, 1500, 250));
+            v.Fit(box, scr, none); v.Drag(2, -200, 99); Check("拉右边只改宽", v.Box == new Rectangle(300, 900, 1300, 250));
+            v.Fit(box, scr, none); v.Drag(5, 50, 30); Check("拉左上角", v.Box == new Rectangle(350, 930, 1450, 220));
+            v.Fit(box, scr, none); v.Drag(10, -9999, -9999); Check("不会拉没了 " + v.Box, v.Box.Width >= 30 && v.Box.Height >= 20);
+            v.Fit(box, scr, none); Check("抓得准：左 右 上 下 左上角 右下角", v.At(297, 1020) == 1 && v.At(1803, 1020) == 2 && v.At(1000, 897) == 4 && v.At(1000, 1153) == 8 && v.At(297, 897) == 5 && v.At(1803, 1153) == 10);
+            var up = v.Area; v.Fit(box, scr, new Rectangle(300, 700, 900, 195)); Check("译文框占了上面，把手就换到下面", v.Area.Y > up.Y && v.Box == box);
+        }
+        using (var v = new Bubble(new Settings())) { v.Words = "测试"; v.Fit(box, scr); using (var o = new LineProbe()) { o.Fit(box, scr, v.Area); Check("默认位置的译文框不压着框线", !v.Area.IntersectsWith(o.Area)); } Check("五个按钮都放得下 " + v.Buttons()[0], v.Buttons()[0].X >= 0); }
+        Check("老设置里没有框线这一项时，默认显示", new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Settings>("{\"Auto\":true}").Outline);
+        using (var app = new App(new Settings { Online = true })) {
+            var h = app.Handle; var menu = (ContextMenuStrip)typeof(App).GetField("menu", Inner).GetValue(app); int opened = 0; menu.Opened += delegate { opened++; };
+            var settle = (System.Windows.Forms.Timer)typeof(App).GetField("settle", Inner).GetValue(app); var main = Screen.PrimaryScreen.Bounds; var at = new Rectangle(main.X + 200, main.Y + main.Height / 2, 500, 120);
+            app.Aim(at, IntPtr.Zero); app.Expand(false); Application.DoEvents(); Check("翻译时框线跟着出来 " + app.outline.Box, app.outline.Visible && app.outline.Box == at);
+            var t = typeof(Floating); Action<int, int, int> pull = (side, dx, dy) => { t.GetField("pressed", Inner).SetValue(app.outline, true); t.GetField("pressAt", Inner).SetValue(app.outline, Point.Empty); t.GetField("pressArea", Inner).SetValue(app.outline, app.outline.Area); t.GetField("edge", Inner).SetValue(app.outline, side); t.GetMethod("DragTo", Inner).Invoke(app.outline, new object[] { new Point(dx, dy) }); Send(app.outline, "OnMouseUp", MouseButtons.Left, Point.Empty); };
+            pull(2, 80, 0); Check("拖完就换成新范围，歇一下再翻 " + app.outline.Box, app.outline.Box == new Rectangle(at.X, at.Y, 580, 120) && settle.Enabled); settle.Stop();
+            pull(0, 30, -40); Check("整块挪走也行 " + app.outline.Box, app.outline.Box == new Rectangle(at.X + 30, at.Y - 40, 580, 120)); settle.Stop();
+            app.set.Moved = true; app.set.Dx = 10; app.set.Dy = -150; app.set.W = 500; app.set.H = 100; app.Restyle(false); var was = app.bubble.Area.Location; pull(5, 60, 20); Check("拉左上角时，调过位置的译文框不动 " + was + app.bubble.Area.Location, app.bubble.Area.Location == was); settle.Stop();
+            app.SetOutline(false); Check("能关掉框线", !app.outline.Visible && app.bubble.Visible); app.SetOutline(true); Check("能再打开", app.outline.Visible);
+            pull(2, 10, 0); app.Collapse(); Check("收起时框线也收起，不再去翻", !app.outline.Visible && !settle.Enabled && app.ball.Visible);
+            foreach (var x in new[] { new { N = "小圆球", C = (Control)app.ball }, new { N = "译文框", C = (Control)app.bubble }, new { N = "框线", C = (Control)app.outline } }) { opened = 0; Send(x.C, "OnMouseDown", MouseButtons.Right, new Point(5, 5)); Send(x.C, "OnMouseUp", MouseButtons.Right, new Point(5, 5)); Application.DoEvents(); Check("右键" + x.N + "会弹出菜单，里面有设置", opened == 1 && menu.Items.Cast<ToolStripItem>().Any(i => i.Text.Contains("设置"))); menu.Close(); Application.DoEvents(); }
+            var d = app.desk; d.StartPosition = FormStartPosition.Manual; d.Location = new Point(-4000, -4000); d.Show(); Application.DoEvents(); using (var o = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(o, new Rectangle(Point.Empty, d.Size)); o.Save(Path.Combine(dir, "desk-line.png")); }
+        }
+        File.Delete(Settings.Path);
     }
     static int Gap(string a, string b) { // 差几个字
         var d = new int[b.Length + 1]; for (int j = 0; j <= b.Length; j++) d[j] = j;
