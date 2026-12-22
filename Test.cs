@@ -131,20 +131,29 @@ static class TestMain {
             var since = typeof(App).GetField("since", Inner); int asked = 0; Func<int> news = () => { int n = pics - asked; asked = pics; return n; }; var h = app.Handle; app.AnyFront = true; app.Clip = s => clip = s;
             Action done = () => { var w = System.Diagnostics.Stopwatch.StartNew(); wait(60); while ((long)since.GetValue(app) >= 0 && w.ElapsedMilliseconds < 8000) wait(20); };
             Action tap = () => { Send(app.ball, "OnMouseDown", MouseButtons.Left, new Point(9, 9)); Send(app.ball, "OnMouseUp", MouseButtons.Left, new Point(9, 9)); };
+            Action hold = () => { Send(app.ball, "OnMouseDown", MouseButtons.Left, new Point(9, 9)); wait(Ball.Hold + 120); Send(app.ball, "OnMouseUp", MouseButtons.Left, new Point(9, 9)); };
             Action<int, int> pull = (dx, dy) => { var t = typeof(Floating); t.GetField("pressed", Inner).SetValue(app.outline, true); t.GetField("pressAt", Inner).SetValue(app.outline, Point.Empty); t.GetField("pressArea", Inner).SetValue(app.outline, app.outline.Area); t.GetField("edge", Inner).SetValue(app.outline, 0); t.GetMethod("DragTo", Inner).Invoke(app.outline, new object[] { new Point(dx, dy) }); Send(app.outline, "OnMouseUp", MouseButtons.Left, Point.Empty); };
             Func<bool> open = () => app.bubble.Visible && app.outline.Visible, shut = () => !app.bubble.Visible && !app.outline.Visible; Func<string> seen = () => " [" + app.bubble.Words + "]";
             app.Start(false); wait(100); Check("启动后小球就在", app.ball.Visible && shut());
+            app.Aim(at, IntPtr.Zero); tap(); wait(600); Check("还没翻过，短按只出框线和提示，不翻" + seen(), news() == 0 && open() && app.bubble.Words.Contains("长按小球")); tap(); Check("再短按就收起", shut() && app.ball.Visible);
             // 自动翻译关着
             app.Framed(at, IntPtr.Zero, true, false); wait(1500); Check("关着：框好了不翻，只提示" + seen(), news() == 0 && open() && app.bubble.Words.Contains("框好了") && app.ball.Visible);
-            tap(); Check("点小球就开始翻，圈在转，小球不消失", app.ball.Busy && app.ball.Visible); done(); Check("翻出来了，圈停了" + seen(), news() == 1 && app.bubble.Words == "译文0号" && !app.ball.Busy && open() && app.ball.Visible);
+            slow = 300; hold(); Check("长按小球就开始翻，圈在转，小球不消失", app.ball.Busy && app.ball.Visible); done(); slow = 0; Check("翻出来了，圈停了" + seen(), news() == 1 && app.bubble.Words == "译文0号" && !app.ball.Busy && open() && app.ball.Visible);
             page = Scene.Pages[1]; wait(3000); page = Scene.Pages[2]; wait(3000); Check("关着：翻了两页，等了 6 秒，一次都没翻" + seen(), news() == 0 && app.bubble.Words == "译文0号");
             pull(12, -8); wait(2500); Check("关着：拖了框线也不翻，译文留着" + seen(), news() == 0 && app.bubble.Words == "译文0号" && open());
-            tap(); done(); Check("字变了，点一下直接翻新的" + seen(), news() == 1 && app.bubble.Words == "译文2号" && open());
-            tap(); Check("字没变，点一下译文和框线都收起，小球还在", shut() && app.ball.Visible); wait(300);
-            tap(); Check("再点一下，旧译文马上出来" + seen(), open() && app.bubble.Words == "译文2号" && !app.ball.Busy); wait(500); Check("而且没有重新请求", news() == 0);
-            tap(); page = Scene.Pages[3]; wait(200); tap(); done(); Check("收起时翻了页，点开是新的" + seen(), news() == 1 && app.bubble.Words == "译文3号");
-            slow = 700; page = Scene.Pages[4]; wait(300); tap(); wait(200); bool busy = app.ball.Busy; tap(); Check("正在翻时点一下，停下并收起", busy && shut() && !app.ball.Busy && app.ball.Visible); wait(1800); Check("停了就不会再冒出来", shut()); slow = 0; news();
-            tap(); done(); Check("再点就重新翻，不会拿错旧译文" + seen(), news() == 1 && app.bubble.Words == "译文4号");
+            tap(); wait(300); tap(); wait(600); Check("字变了，短按收起再打开也不翻，旧译文变淡" + seen(), news() == 0 && open() && app.bubble.Words == "译文0号" && app.bubble.Dim);
+            hold(); done(); Check("长按才翻新的，字不淡了" + seen(), news() == 1 && app.bubble.Words == "译文2号" && open() && !app.bubble.Dim);
+            tap(); Check("短按，译文和框线都收起，小球还在", shut() && app.ball.Visible); wait(300);
+            tap(); Check("再短按，译文马上出来，没变淡" + seen(), open() && app.bubble.Words == "译文2号" && !app.bubble.Dim && !app.ball.Busy); wait(500); Check("而且没有重新请求", news() == 0);
+            tap(); page = Scene.Pages[3]; wait(200); hold(); done(); Check("收起时长按，直接翻新的并显示出来" + seen(), news() == 1 && app.bubble.Words == "译文3号" && open());
+            slow = 700; page = Scene.Pages[4]; wait(300); hold(); bool busy = app.ball.Busy; tap(); Check("正在翻时短按，只收起，后台接着翻", busy && shut() && app.ball.Busy); done(); wait(300); Check("翻完也不会自己冒出来", shut() && !app.ball.Busy && news() == 1); tap(); Check("短按打开就是翻好的" + seen(), open() && app.bubble.Words == "译文4号" && !app.bubble.Dim);
+            page = Scene.Pages[1]; slow = 1500; wait(300); hold(); busy = app.ball.Busy; hold(); Check("正在翻时长按，停下，框还在，留着旧译文但变淡" + seen(), busy && !app.ball.Busy && open() && app.bubble.Words == "译文4号" && app.bubble.Dim); wait(3500); Check("停了就不会再变", app.bubble.Words == "译文4号"); page = Scene.Pages[4]; news();
+            slow = 500; hold(); busy = app.ball.Busy; Send(app.ball, "OnMouseDown", MouseButtons.Left, new Point(9, 9)); typeof(App).GetMethod("Stop", Inner).Invoke(app, null); slow = 0; wait(Ball.Hold + 200); Send(app.ball, "OnMouseUp", MouseButtons.Left, new Point(9, 9)); wait(600); Check("想停的时候刚好翻完，不会又翻一遍", busy && !app.ball.Busy && open() && news() == 1);
+            // 手势本身
+            Send(app.ball, "OnMouseDown", MouseButtons.Left, new Point(9, 9)); wait(250); Check("按着没到时间，还没翻", news() == 0 && !app.ball.Busy); using (var o = Snap(app.ball, 4, Color.FromArgb(70, 90, 80))) o.Save(Path.Combine(dir, "ball-hold.png")); Send(app.ball, "OnMouseUp", MouseButtons.Left, new Point(9, 9)); Check("没按满就松手，算短按", shut()); wait(500); Check("松手后不会再翻", news() == 0 && shut()); tap();
+            var ft = typeof(Floating); var home = app.ball.Area; Send(app.ball, "OnMouseDown", MouseButtons.Left, new Point(9, 9)); var p0 = (Point)ft.GetField("pressAt", Inner).GetValue(app.ball); ft.GetMethod("DragTo", Inner).Invoke(app.ball, new object[] { new Point(p0.X - 60, p0.Y + 40) }); wait(Ball.Hold + 300); Send(app.ball, "OnMouseUp", MouseButtons.Left, new Point(9, 9)); wait(300); Check("按着拖动只是挪小球，不翻也不收起 " + app.ball.Area, news() == 0 && open() && app.ball.Home.X == home.X - 60 && app.ball.Home.Y == home.Y + 40);
+            Send(app.ball, "OnMouseDown", MouseButtons.Left, new Point(9, 9)); app.ball.Capture = false; wait(Ball.Hold + 300); Check("按着时鼠标被别的窗口抢走，不会误翻", news() == 0 && !app.ball.Busy && open());
+            hold(); done(); Check("再长按就重新翻" + seen(), news() == 1 && app.bubble.Words == "译文4号");
             app.Redo(); done(); Check("点“重新翻译”还是会翻", news() == 1); typeof(App).GetMethod("Go", Inner).Invoke(app, null); done(); Check("按 F8 还是会翻", news() == 1);
             page = Scene.Pages[0]; app.Framed(at, IntPtr.Zero, false, false); done(); Check("临时框一次还是会翻" + seen(), news() == 1 && app.bubble.Words == "译文0号");
             // 复制
@@ -159,10 +168,10 @@ static class TestMain {
             app.Framed(at, IntPtr.Zero, true, false); done(); got = news(); Check("开着：框完自动翻 " + got, got == 1); slow = 900; page = Scene.Pages[2]; var w1 = System.Diagnostics.Stopwatch.StartNew(); while (!app.ball.Busy && w1.ElapsedMilliseconds < 4000) wait(10);
             busy = app.ball.Busy; press(0); wait(2200); Check("自动翻到一半时关掉，马上停，旧译文不动" + seen(), busy && !app.set.Auto && !app.ball.Auto && !app.ball.Busy && app.bubble.Words == "译文1号" && !app.bubble.Dim); slow = 0; news();
             press(0); wait(50); pull(6, 6); press(0); wait(1500); got = news(); Check("开着时拖完，没等翻就关掉，也不翻 " + got, got == 0);
-            // 下雨的画面：点小球能收起
-            rain = true; page = Scene.Pages[3]; wait(3000); tap(); done(); wait(2500); news(); tap(); done(); got = news(); Check("一直下雨，字没变，点一下也是收起（多认了 " + got + " 次字）", shut()); rain = false;
+            // 下雨的画面：短按照样只管收起和显示
+            rain = true; page = Scene.Pages[3]; wait(3000); hold(); done(); wait(2500); news(); tap(); Check("一直下雨，短按也是收起", shut()); wait(300); tap(); wait(500); got = news(); Check("再打开，没有重新翻 " + got + seen(), got == 0 && open() && app.bubble.Words == "译文3号" && !app.bubble.Dim); rain = false;
             // 出错、关掉小球
-            code = 401; page = Scene.Pages[4]; tap(); done(); Check("出错时小球变红圈" + seen(), app.ball.Bad && !app.ball.Busy && open()); code = 200; tap(); Check("收起后不红了", shut() && !app.ball.Bad);
+            code = 401; page = Scene.Pages[4]; hold(); done(); Check("出错时小球变红圈" + seen(), app.ball.Bad && !app.ball.Busy && open()); code = 200; tap(); Check("收起后不红了", shut() && !app.ball.Bad);
             app.SetStay(false); Check("能关掉小球", !app.ball.Visible); app.Toggle(); done(); app.Toggle(); Check("关了小球，Shift+F8 照样能用，小球不冒出来", shut() && !app.ball.Visible); app.SetStay(true); Check("能再打开", app.ball.Visible);
             // 压着原文时
             bool real = app.Cloak(app.ball.Handle, 0x11); int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error(); app.Cloak(app.ball.Handle, 0); bool other; using (var f = new Form()) other = app.Cloak(f.Handle, 0x11); log.AppendLine("说明 这个环境里系统真能藏小球：" + real + "，能藏普通窗口：" + other + "，错误码 " + err);

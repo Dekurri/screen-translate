@@ -476,14 +476,17 @@ abstract class Floating : Form {
     }
 }
 
-/// 小圆球：一直在屏幕上。闲着时变淡，贴着左右边就缩进去一半，鼠标靠近再出来
+/// 小圆球：一直在屏幕上。短按和长按是两件事，拖动两样都不算。闲着时变淡，贴着左右边就缩进去一半，鼠标靠近再出来
 class Ball : Floating {
-    public const int Idle = 4000, Faint = 110; // 闲多久（毫秒）、淡到多少
-    readonly Bitmap face; public event Action Tapped; readonly System.Windows.Forms.Timer beat = new System.Windows.Forms.Timer { Interval = 60 };
-    readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew(); Rectangle home; long still, nod; int veil = 255, turn; bool green;
+    public const int Idle = 4000, Faint = 110, Hold = 400; // 闲多久（毫秒）、淡到多少、按多久算长按
+    readonly Bitmap face; public event Action Tapped; public event Action<bool> Held; readonly System.Windows.Forms.Timer beat = new System.Windows.Forms.Timer { Interval = 60 };
+    readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew(); Rectangle home; long still, nod, down; int veil = 255, turn; bool green, halt; float held; // held：长按按到几成了；halt：按下去时正在翻，这次长按就是要停
     public bool Busy { get; private set; } public bool Auto { get; private set; } public bool Bad { get; private set; }
     public Ball(Bitmap icon) { face = icon; Cursor = Cursors.Hand; beat.Tick += delegate { Step(clock.ElapsedMilliseconds, Cursor.Position); }; VisibleChanged += delegate { beat.Enabled = Visible; Wake(); }; }
     protected override void Clicked(Point p) { if (Tapped != null) Tapped(); }
+    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) { down = clock.ElapsedMilliseconds; halt = Busy; beat.Interval = 15; } }
+    /// 按着的时候被别的窗口抢走鼠标，收不到松手，就当没按过
+    protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); if (pressed && !dragging && !Capture) pressed = false; }
     protected override byte Veil { get { return (byte)veil; } }
     public int Shade { get { return veil; } }
     public Rectangle Home { get { return home; } } // 没缩进去时的位置
@@ -500,12 +503,17 @@ class Ball : Floating {
         return Screen.AllScreens.Any(s => s.Bounds != scr && s.Bounds.IntersectsWith(part)) ? home.X : x; // 旁边还有一块屏幕就不缩，免得露到那边去
     }
     public void Step(long ms, Point mouse) {
-        if (pressed) { still = ms; return; }
+        if (pressed) {
+            still = ms; held = dragging ? 0 : Math.Min(1f, (ms - down) / (float)Hold); if (dragging) return;
+            if (held < 1) { veil = 255; Render(); return; }
+            pressed = false; held = 0; Render(); if (Held != null) Held(halt); return; // 到时间就算，不等松手；pressed 清掉了，松手时不会再算一次短按
+        }
+        bool let = held > 0; held = 0; if (beat.Interval != 60) beat.Interval = 60;
         var near = home; near.Inflate(home.Width, home.Height); bool ok = ms < nod;
         if (Busy || ok || near.Contains(mouse)) still = ms;
         bool rest = ms - still >= Idle; int to = (rest ? Tucked() : home.X) - Area.X, x = Area.X + (Math.Abs(to) < 3 ? to : to / 2);
         int v = rest ? Math.Max(Faint, veil - 12) : Math.Min(255, veil + 48);
-        if (v == veil && x == Area.X && Area.Y == home.Y && ok == green && !Busy) return; // 没变化就不重画
+        if (v == veil && x == Area.X && Area.Y == home.Y && ok == green && !Busy && !let) return; // 没变化就不重画
         veil = v; green = ok; Area = new Rectangle(new Point(x, home.Y), home.Size); if (Busy) turn = (turn + 24) % 360; Render();
     }
     public override Bitmap Draw() {
@@ -517,6 +525,8 @@ class Ball : Floating {
             var c = Busy ? Color.FromArgb(200, 24, 30, 42) : green ? Color.FromArgb(52, 178, 104) : Bad ? Color.FromArgb(226, 62, 54) : Auto ? Color.FromArgb(52, 132, 236) : Color.FromArgb(230, 255, 255, 255);
             using (var p = new Pen(c, w)) g.DrawEllipse(p, r);
             if (Busy) using (var p = new Pen(Color.FromArgb(120, 200, 255), w) { StartCap = LineCap.Round, EndCap = LineCap.Round }) g.DrawArc(p, r, turn, 110);
+            if (held > 0.2f) { float k = Math.Max(4f, b.Width / 9f); var q = new RectangleF(k / 2 + 0.5f, k / 2 + 0.5f, b.Width - k - 1, b.Height - k - 1); // 按着时圈慢慢转满；太短的不画，免得短按也闪一下
+                using (var p = new Pen(Color.FromArgb(210, 24, 30, 42), k)) g.DrawEllipse(p, q); using (var p = new Pen(halt ? Color.FromArgb(255, 150, 60) : Color.FromArgb(120, 200, 255), k)) g.DrawArc(p, q, -90, 360 * held); }
         }
         return b;
     }
@@ -858,7 +868,7 @@ class App : Form {
         tray.Icon = SmallIcon(SystemInformation.SmallIconSize.Width);
         tray.Text = "截图翻译"; menu = BuildMenu(); tray.ContextMenuStrip = menu;
         tray.MouseClick += (o, e) => { if (e.Button == MouseButtons.Left) OpenDesk(); };
-        ball.Tapped += Tap; ball.MouseUp += (o, e) => { if (e.Button == MouseButtons.Right) OpenMenu(Cursor.Position); };
+        ball.Tapped += Toggle; ball.Held += Press; ball.MouseUp += (o, e) => { if (e.Button == MouseButtons.Right) OpenMenu(Cursor.Position); };
         ball.Dropped += () => { ball.Settle(Floating.Inside(ball.Area, Screen.FromRectangle(ball.Area).Bounds)); ball.Render(); set.BallMoved = true; set.BallX = ball.Area.X; set.BallY = ball.Area.Y; set.Save(); };
         bubble.MouseUp += (o, e) => { if (e.Button == MouseButtons.Right) OpenMenu(Cursor.Position); };
         bubble.Dropped += Remember;
@@ -983,30 +993,35 @@ if (bad.Count > 0) tray.ShowBalloonTip(5000, "截图翻译", string.Join("、", 
         var at = set.BallMoved ? new Point(set.BallX, set.BallY) : new Point(scr.Right - d - d / 3, scr.Top + scr.Height / 3);
         ball.Settle(Floating.Inside(new Rectangle(at, new Size(d, d)), scr)); Mood(); ball.Open();
     }
-    public void Collapse() { Stop(); settle.Stop(); bad = false; bubble.Hide(); outline.Hide(); bubble.Hover = false; Shield(Rectangle.Empty); ShowBall(); Mood(); }
+    /// 只是收起，正在翻的接着翻，再打开就能看到
+    public void Collapse() { settle.Stop(); bad = false; bubble.Hide(); outline.Hide(); bubble.Hover = false; Shield(Rectangle.Empty); ShowBall(); Mood(); }
     public void Expand(bool now) {
         if (abs.IsEmpty && !Recall()) { Pick(true, now); return; }
         ShowBall(); bubble.Fit(Box(), Scr()); bubble.Open(); ShowOutline();
         if (now) Translate(Box(), true, false, null);
     }
-    /// 左键点小圆球：没显示译文就翻；正在翻就停下收起；字变了就翻新的；字没变就收起
-    public void Tap() {
-        if (picking) return;
-        if (since >= 0 || settle.Enabled) Collapse(); else if (!bubble.Visible) Unfold();
-        else if (GameInFront() && Peek() == 1) Translate(Box(), true, false, null, false, true); else Collapse();
+    const string Doing = "翻译中…";
+    string How { get { return (set.Stay ? "长按小球，或者按 F8" : "按 F8") + "，就开始翻译。"; } }
+    /// 短按小圆球、Shift+F8：只管显示和收起，不翻译。译文不是眼前这句的，就变淡
+    public void Toggle() {
+        if (picking) return; if (bubble.Visible) { Collapse(); return; }
+        if (abs.IsEmpty && !Recall()) { Pick(true); return; }
+        if (since < 0) {
+            if (said.Length > 0) { bubble.Words = said; bubble.Dim = lastKeep && !fresh || Peek() == 1; }
+            else if (bubble.Words.Length == 0 || bubble.Words == Doing) { bubble.Words = "还没有译文。" + How; bubble.Dim = true; }
+        }
+        Expand(false);
     }
-    /// 框里还是上次那句，就直接拿出上次的译文，不再问一遍
-    void Unfold() {
-        if (abs.IsEmpty && !Recall()) { Pick(true, true); return; }
-        bool same = fresh && said.Length > 0 && Peek() == 0; if (same) { bubble.Words = said; bubble.Dim = false; }
-        Expand(!same);
+    /// 长按小圆球：只管翻译。按下去时正在翻，就是要停；要是刚好翻完了，就什么都不做
+    public void Press(bool halt) {
+        if (picking) return; if (!halt) { if (since < 0) { settle.Stop(); Go(); } return; }
+        if (since < 0) return; settle.Stop(); Stop(); Say(said.Length > 0 ? said : "停下了。" + How, true);
     }
     /// 框里的字和上次翻的时候比：0 没变 1 变了 2 没有字。截不到就当没变
     int Peek() {
         var box = Box(); box.Intersect(SystemInformation.VirtualScreen); if (box.Width < 8 || box.Height < 8 || !Shield(box)) return 0;
         try { using (var b = Shot.Take(box)) return watcher.Look(b); } catch (System.ComponentModel.Win32Exception) { return 0; }
     }
-    public void Toggle() { if (picking) return; if (bubble.Visible) Collapse(); else Unfold(); }
     void Go() { if (picking) return; if (bubble.Visible && !abs.IsEmpty) Translate(Box(), true, false, null); else Expand(true); }
 
     // ---- 框选 ----
@@ -1031,7 +1046,7 @@ if (bad.Count > 0) tray.ShowBalloonTip(5000, "截图翻译", string.Join("、", 
             set.Game = Native.Title(w); set.X = rel.X; set.Y = rel.Y; set.Wide = rel.Width; set.High = rel.Height; set.Save();
         }
     }
-    /// now：框完就翻，不管自动翻译开没开（点小圆球、按 F8 时还没框过，就走这里）
+    /// now：框完就翻，不管自动翻译开没开（长按小圆球、按 F8 时还没框过，就走这里）
     public void Pick(bool keep, bool now = false) {
         if (picking) return;
         bool was = bubble.Visible, busy = since >= 0;
@@ -1047,7 +1062,7 @@ if (bad.Count > 0) tray.ShowBalloonTip(5000, "截图翻译", string.Join("、", 
     public void Framed(Rectangle r, IntPtr w, bool keep, bool now) {
         if (keep || abs.IsEmpty) Aim(r, w);
         if (!keep || now || set.Auto) { Expand(false); Translate(r, keep, false, null); return; }
-        bubble.Words = set.Stay ? "框好了。点一下小球，或者按 F8，就开始翻译。" : "框好了。按 F8 就开始翻译。"; bubble.Dim = true; Expand(false);
+        bubble.Words = "框好了。" + How; bubble.Dim = true; Expand(false);
     }
 
     // ---- 自动翻译 ----
@@ -1064,7 +1079,7 @@ if (bad.Count > 0) tray.ShowBalloonTip(5000, "截图翻译", string.Join("、", 
         if (since >= 0 && clock.ElapsedMilliseconds - since < 8000) return; // 上一句还没翻完：背景一动就取消重来的话，会一直出不了译文。真翻页了，翻完马上会看出来
         box.Intersect(SystemInformation.VirtualScreen); if (box.Width < 8 || box.Height < 8 || !Shield(box)) return;
         Bitmap b = null;
-        try { b = Shot.Take(box); if (watcher.Feed(b, clock.ElapsedMilliseconds) && set.Auto) { // 关着自动翻译也看，只为认出哪些是雨、花瓣，点小圆球时才判断得准；不发出去
+        try { b = Shot.Take(box); if (watcher.Feed(b, clock.ElapsedMilliseconds) && set.Auto) { // 关着自动翻译也看，只为认出哪些是雨、花瓣，打开译文框时才知道旧译文还对不对；不发出去
             Translate(box, true, true, b); b = null; } }
         catch (System.ComponentModel.Win32Exception) { } // 锁屏时截不了，过会儿再说
         finally { if (b != null) b.Dispose(); }
@@ -1089,7 +1104,7 @@ if (bad.Count > 0) tray.ShowBalloonTip(5000, "截图翻译", string.Join("、", 
         if (picking) return; if (abs.IsEmpty) { Pick(true, true); return; }
         Expand(false); Translate(lastKeep ? Box() : lastPick, lastKeep, false, null, true);
     }
-    async void Translate(Rectangle r, bool keep, bool auto, Bitmap ready, bool again = false, bool tap = false) { // tap：点小圆球来的，读出来还是同一句就收起
+    async void Translate(Rectangle r, bool keep, bool auto, Bitmap ready, bool again = false) {
         lastPick = r; lastKeep = keep; Stop(); since = clock.ElapsedMilliseconds; self = auto; fresh = bad = false; Mood(); var mine = job = new CancellationTokenSource(); string before = bubble.Words; bool wasDim = bubble.Dim;
         try {
             r.Intersect(SystemInformation.VirtualScreen);
@@ -1098,10 +1113,10 @@ if (bad.Count > 0) tray.ShowBalloonTip(5000, "截图翻译", string.Join("、", 
                 if (keep) watcher.Mark(ready); else using (var main = Shot.Take(Box())) watcher.Mark(main); } else watcher.Mark(ready); // 临时框的译文留着，等对话框翻页再换
             using (var bmp = Shot.Fit(ready)) {
                 if (Shot.Blank(bmp)) { if (auto) return; throw new UserError("截不到画面。请把游戏改成窗口或无边框模式再试。"); }
-                if ((auto || tap) && before.Length > 0) { bubble.Dim = true; bubble.Render(); } else Say("翻译中…", true);
+                if (auto && before.Length > 0) { bubble.Dim = true; bubble.Render(); } else Say(Doing, true);
                 string src = await engine.Read(bmp, mine.Token);
                 if (mine != job) return;
-                if ((auto || tap) && src == shown && said.Length > 0) { watcher.Same(); fresh = keep; Say(said, false); if (tap) Collapse(); return; }
+                if (auto && src == shown && said.Length > 0) { watcher.Same(); fresh = keep; Say(said, false); return; }
                 string t = await engine.Translate(src, keep, mine.Token, again); if (engine.Cut) t += Engine.More;
                 if (mine != job) return;
                 shown = src; said = t; fresh = keep; watcher.Real(); Say(t, false); if (Translated != null) Translated(src, t);
@@ -1112,7 +1127,7 @@ if (bad.Count > 0) tray.ShowBalloonTip(5000, "截图翻译", string.Join("、", 
         catch (Exception e) { if (mine == job) { shown = said = ""; bad = true; Say("出错了：" + e.Message, true); } }
         finally { if (mine == job) { since = -1; Mood(); } }
     }
-    void Say(string t, bool dim) { if (!bubble.Visible) return; bubble.Words = t; bubble.Dim = dim; bubble.Fit(Box(), Scr()); bubble.Render(); }
+    void Say(string t, bool dim) { bubble.Words = t; bubble.Dim = dim; if (!bubble.Visible) return; bubble.Fit(Box(), Scr()); bubble.Render(); }
 
     protected override void OnFormClosed(FormClosedEventArgs e) {
         for (int i = 1; i <= 4; i++) Native.UnregisterHotKey(Handle, i);
