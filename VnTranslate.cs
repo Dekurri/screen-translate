@@ -106,11 +106,18 @@ class Engine {
         return new Dictionary<string, object> { { "role", role }, { "content", text } };
     }
 
-    async Task<string> Chat(List<object> messages, CancellationToken stop, double heat = 0) {
+    const int Context = 8192; // 本机模型一次能装下多少（截图、原文、上文、译文加起来）。每次都要一样，不然 Ollama 会重装模型
+    const int Short = 600; public static int Long = 3000; // 本机模型最多写多少。短句子用小的，免得模型偶尔绕圈时等太久
+    bool chopped; // 上一次回答没写完就停了
+    /// 刚才这次没翻完，要告诉用户
+    public bool Cut { get; private set; }
+    public const string More = "\n\n（后面没翻完，请框小一点，分几次翻。）";
+
+    async Task<string> Chat(List<object> messages, CancellationToken stop, double heat = 0, int most = Short) {
         var js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         string body = js.Serialize(new Dictionary<string, object> {
             { "model", Model }, { "stream", false }, { "think", false }, { "keep_alive", "30m" }, { "messages", messages },
-            { "options", new Dictionary<string, object> { { "temperature", heat }, { "num_predict", 600 } } } });
+            { "options", new Dictionary<string, object> { { "temperature", heat }, { "num_predict", most }, { "num_ctx", Context } } } });
         HttpResponseMessage res; string text;
         try {
             res = await http.PostAsync(Ollama + "/api/chat", new StringContent(body, Encoding.UTF8, "application/json"), stop).ConfigureAwait(false);
@@ -123,6 +130,7 @@ class Engine {
         if ((int)res.StatusCode == 404) throw new UserError("Ollama 里没找到 " + Model + "。");
         if (!res.IsSuccessStatusCode) throw new UserError("Qwen 出错了（" + (int)res.StatusCode + "），请再按一次 F8。");
         var root = js.Deserialize<Dictionary<string, object>>(text);
+        chopped = root.ContainsKey("done_reason") && root["done_reason"] as string == "length";
         if (!root.ContainsKey("message")) return "";
         return (((Dictionary<string, object>)root["message"])["content"] as string ?? "").Trim();
     }
@@ -171,11 +179,12 @@ class Engine {
         if (look && (code == 400 || code == 415 || code == 422)) throw new UserError(Blind + "（" + code + "）" + Why(js, text, key));
         if (code < 200 || code > 299) throw new UserError("在线接口出错了（" + code + "）" + Why(js, text, key));
         try {
-            var c = (Dictionary<string, object>)((ArrayList)js.Deserialize<Dictionary<string, object>>(text)["choices"])[0];
+            var c = (Dictionary<string, object>)((ArrayList)js.Deserialize<Dictionary<string, object>>(text)["choices"])[0]; chopped = c.ContainsKey("finish_reason") && c["finish_reason"] as string == "length";
             return Regex.Replace(((Dictionary<string, object>)c["message"])["content"] as string ?? "", "<think>.*?</think>", "", RegexOptions.Singleline).Trim();
         } catch (Exception) { throw new UserError("在线接口的回答看不懂，可能不是 OpenAI 兼容接口。"); }
     }
-    Task<string> Ask(List<object> m, CancellationToken stop, double heat = 0) { return set.Online ? Remote(m, stop) : Chat(m, stop, heat); }
+    Task<string> Ask(List<object> m, CancellationToken stop, double heat = 0, int most = Short) { return set.Online ? Remote(m, stop) : Chat(m, stop, heat, most); }
+    static int Between(int n) { return Math.Max(Short, Math.Min(Long, n)); }
 
     const string Blind = "这个模型可能看不了图。换个能看图的（DeepSeek 用 deepseek-flash），或在设置里取消在线认字";
     /// 模型没看到图，回了句解释
@@ -201,7 +210,8 @@ class Engine {
             var parts = new object[] { new Dictionary<string, object> { { "type", "text" }, { "text", ReadAsk } }, new Dictionary<string, object> { { "type", "image_url" }, { "image_url", new Dictionary<string, object> { { "url", "data:image/png;base64," + pic } } } } };
             s = await Remote(new List<object> { new Dictionary<string, object> { { "role", "user" }, { "content", parts } } }, stop, true).ConfigureAwait(false);
             if (NoEyes(s)) { if (Link != null) Link(false, Blind + "。"); throw new UserError(Blind + "。"); }
-        } else { var m = Msg("user", ReadAsk); m["images"] = new[] { pic }; s = await Chat(new List<object> { m }, stop).ConfigureAwait(false); }
+        } else { var m = Msg("user", ReadAsk); m["images"] = new[] { pic }; s = await Chat(new List<object> { m }, stop, 0, Between(bmp.Width * bmp.Height / 250)).ConfigureAwait(false); } // 画面越大，字越多
+        Cut = chopped;
         s = Bare(s);
         if (s.Length == 0 || s.Trim('「', '」', '。', '.', ' ') == "NONE") throw new NoText("这块画面里没认出文字。按 F9 可以重新框。");
         return s;
@@ -215,28 +225,30 @@ class Engine {
 
     /// again：用户嫌译得不对，丢掉上文，真的重新问一次
     public async Task<string> Translate(string src, bool remember, CancellationToken stop, bool again = false) {
-        if (again) Forget(); double heat = again ? 0.6 : 0; string[][] past;
-        lock (history) past = history.ToArray();
+        if (again) Forget(); int most = Between(src.Length); double heat = again ? 0.6 : 0; string[][] past;
+        lock (history) past = history.ToArray(); bool cut;
         if (past.Length > 0 && past[past.Length - 1][0] == src) return past[past.Length - 1][1];
         string lang = Lang(src), role = Role(lang); var eg = Sample(lang);
-        var msgs = new List<object> { Msg("system", role), Msg("user", eg[0]), Msg("assistant", eg[1]) };
+        var msgs = new List<object> { Msg("system", role) }; if (src.Length < 600) { msgs.Add(Msg("user", eg[0])); msgs.Add(Msg("assistant", eg[1])); } // 示范一句怎么译。长文不带，不然模型会把示范也抄进译文
+        int room = 1500; past = past.Reverse().TakeWhile(p => (room -= p[0].Length + p[1].Length) >= 0).Reverse().ToArray(); // 上文太长就少带几段，给这次的留地方
         foreach (var p in past) { msgs.Add(Msg("user", p[0])); msgs.Add(Msg("assistant", p[1])); }
         msgs.Add(Msg("user", src));
-        string t = await Ask(msgs, stop, heat).ConfigureAwait(false);
+        string t = await Ask(msgs, stop, heat, most).ConfigureAwait(false); cut = chopped;
         if (Excuse(src, t)) { // 上文可能已经带偏了，一起丢掉，换个说法再试一次
-            Forget(); t = await Ask(new List<object> { Msg("user", "把下面的文字翻译成简体中文，已经是中文就照抄。只输出结果，不要解释：\n" + src) }, stop).ConfigureAwait(false);
+            Forget(); t = await Ask(new List<object> { Msg("user", "把下面的文字翻译成简体中文，已经是中文就照抄。只输出结果，不要解释：\n" + src) }, stop, 0, most).ConfigureAwait(false); cut = chopped;
             if (Excuse(src, t)) throw new UserError("这句没翻出来。点“重新翻译”再试一次。");
         }
-        if (Untranslated(lang, src, t)) // 去掉上文，说得更直接，再试一次
-            t = await Ask(new List<object> { Msg("system", role), Msg("user", "把下面的" + lang + "翻译成简体中文，只输出中文：\n" + src) }, stop).ConfigureAwait(false);
+        if (Untranslated(lang, src, t)) { // 去掉上文，说得更直接，再试一次
+            t = await Ask(new List<object> { Msg("system", role), Msg("user", "把下面的" + lang + "翻译成简体中文，只输出中文：\n" + src) }, stop, 0, most).ConfigureAwait(false); cut = chopped; }
         if (lang == "英文" && Invented(src, t)) { // 只多问一次，还不对就用原来的
-            string t2 = await Ask(new List<object> { Msg("system", role), Msg("user", "把下面的英文翻译成简体中文，只输出中文。原文没写具体比例的地方，就译成“一小部分”“几分之一”这类说法，不要写成具体的分数：\n" + src) }, stop).ConfigureAwait(false);
-            if (t2.Length > 0 && !Invented(src, t2) && !Untranslated(lang, src, t2) && !Excuse(src, t2)) t = t2;
+            string t2 = await Ask(new List<object> { Msg("system", role), Msg("user", "把下面的英文翻译成简体中文，只输出中文。原文没写具体比例的地方，就译成“一小部分”“几分之一”这类说法，不要写成具体的分数：\n" + src) }, stop, 0, most).ConfigureAwait(false);
+            if (t2.Length > 0 && !Invented(src, t2) && !Untranslated(lang, src, t2) && !Excuse(src, t2) && (cut || !chopped)) { t = t2; cut = chopped; }
         }
         t = Paragraphs(Bare(t));
         bool open = false; t = Regex.Replace(t, "[\"“”]", m => (open = !open) ? "“" : "”"); // 模型偶尔把引号配错
         if (t.Length == 0) throw new UserError("没拿到译文，请再按一次 F8。");
-        if (remember && !Untranslated(lang, src, t)) lock (history) {
+        if (cut) Cut = true;
+        if (remember && !cut && !Untranslated(lang, src, t)) lock (history) {
             if (history.Count > 0 && src.StartsWith(history[history.Count - 1][0])) history.RemoveAt(history.Count - 1); // 上次只截到半句，换成整句
             history.Add(new[] { src, t }); if (history.Count > 3) history.RemoveAt(0); }
         return t;
@@ -511,17 +523,23 @@ class Bubble : Floating {
     float Tall(float k, int width) {
         using (var g = Graphics.FromImage(Scratch)) using (var f = MakeFont(k)) { g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias; return g.MeasureString(Words + "\u200b", f, Math.Max(20, width - Pad * 2), Format).Height + 2; }
     }
+    /// 译文长到整个屏幕高都放不下时，临时加宽，免得最后几行看不见
+    int Widen(int w, Rectangle scr) {
+        int most = (int)(scr.Width - Em * 2);
+        while (w < most && Tall(Look.Font * 0.7f, w) + Strip + Pad > scr.Height * 0.94f) w = Math.Min(most, w + (int)(Em * 4));
+        return w;
+    }
     /// 按原文框的位置和用户调过的位置，算出这次该多大、在哪
     public void Fit(Rectangle box, Rectangle scr) {
         Em = Math.Max(16f, scr.Height / 46f);
         if (pressed) return;
         if (Look.Moved) {
             var r = new Rectangle(box.X + Look.Dx, box.Y + Look.Dy, Math.Max(Look.W, Least.Width), Look.H);
-            int need = (int)Tall(Look.Font * 0.7f, r.Width) + Strip + Pad; // 字缩到七成还放不下，才临时长高
+            r.Width = Widen(r.Width, scr); int need = (int)Tall(Look.Font * 0.7f, r.Width) + Strip + Pad; // 字缩到七成还放不下，才临时长高
             if (need > r.Height) r.Height = need;
             Area = Inside(r, scr); return;
         }
-        int w = (int)Math.Min(scr.Width - Em * 2, Math.Max(Em * 22, Math.Min(box.Width, Em * 44)));
+        int w = (int)Math.Min(scr.Width - Em * 2, Math.Max(Em * 22, Math.Min(box.Width, Em * 44))); w = Widen(w, scr);
         int h = (int)Math.Max(Tall(Look.Font, w), Em * Look.Font * 2.7f) + Strip + Pad;
         Area = Inside(Place(box, new Size(w, h), scr, (int)(Em * (Look.Outline ? 1.7f : 0.4f))), scr); // 有框线时让开一点，别压住它的把手
     }
@@ -883,7 +901,7 @@ class App : Form {
     void Mood() { if (!ball.IsDisposed) ball.Mood(since >= 0, set.Auto, bad); }
     public Action<string> Clip = t => Clipboard.SetDataObject(t, true, 5, 60); // 自测时换掉，不动真剪贴板
     public bool Copy(bool chinese) {
-        string t = chinese ? said : shown; if (t.Length == 0) return false;
+        string t = chinese ? said.Replace(Engine.More, "") : shown; if (t.Length == 0) return false;
         try { Clip(t.Replace("\r", "").Replace("\n", "\r\n")); return true; } catch (System.Runtime.InteropServices.ExternalException) { return false; } // 剪贴板正被别的软件占着
     }
     public void SetOutline(bool on) { set.Outline = on; Restyle(false); if (desk.Visible) desk.Fill(); }
@@ -1061,7 +1079,7 @@ if (bad.Count > 0) tray.ShowBalloonTip(5000, "截图翻译", string.Join("、", 
                 string src = await engine.Read(bmp, mine.Token);
                 if (mine != job) return;
                 if ((auto || tap) && src == shown && said.Length > 0) { watcher.Same(); fresh = keep; Say(said, false); if (tap) Collapse(); return; }
-                string t = await engine.Translate(src, keep, mine.Token, again);
+                string t = await engine.Translate(src, keep, mine.Token, again); if (engine.Cut) t += Engine.More;
                 if (mine != job) return;
                 shown = src; said = t; fresh = keep; watcher.Real(); Say(t, false); if (Translated != null) Translated(src, t);
             }

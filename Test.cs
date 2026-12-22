@@ -1,4 +1,4 @@
-// 自测，不进正式程序。line：框线和右键菜单，不截屏；ball：小圆球和自动翻译开关，画面和接口都是假的；text：译文的星号、分段、分数；offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
+// 自测，不进正式程序。line：框线和右键菜单，不截屏；ball：小圆球和自动翻译开关，画面和接口都是假的；text：译文的星号、分段、分数，长译文放不放得下；long：一整页英文，要开 Ollama；offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.IO; using System.Linq; using System.Text; using System.Text.RegularExpressions; using System.Threading; using System.Windows.Forms;
 
 static class Scene {
@@ -41,7 +41,7 @@ static class TestMain {
     static string Plain(string t) { return Regex.Replace(t.Normalize(NormalizationForm.FormKC), @"[\s「」]", ""); }
     [STAThread] static int Main(string[] a) {
         Program.Prepare(); string dir = Application.StartupPath;
-        try { if (a[0] == "live") Live(dir, false); else if (a[0] == "web") Live(dir, true); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else if (a[0] == "line") Line(dir); else if (a[0] == "ball") Balls(dir); else if (a[0] == "text") Words(); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
+        try { if (a[0] == "live") Live(dir, false); else if (a[0] == "web") Live(dir, true); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else if (a[0] == "line") Line(dir); else if (a[0] == "ball") Balls(dir); else if (a[0] == "text") Words(); else if (a[0] == "long") Page(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
         File.WriteAllText(Path.Combine(dir, a[0] + ".txt"), log.ToString(), new UTF8Encoding(false)); return bad;
     }
     static void Offline(string dir) {
@@ -120,10 +120,10 @@ static class TestMain {
     static Bitmap Snap(Floating f, float zoom, Color back) { using (var b = f.Draw()) { var o = new Bitmap((int)(b.Width * zoom), (int)(b.Height * zoom)); using (var g = Graphics.FromImage(o)) { g.Clear(back); g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(b, 0, 0, o.Width, o.Height); } return o; } }
     static void Balls(string dir) {
         log.AppendLine("会话 " + System.Diagnostics.Process.GetCurrentProcess().SessionId + "（0 表示不在你的桌面上）");
-        var keys = new[] { "わずかな", "誰だ", "男は答", "通さない", "雨の音" }; string page = Scene.Pages[0], clip = null; int pics = 0, texts = 0, slow = 0, code = 200; bool rain = false; var clock = System.Diagnostics.Stopwatch.StartNew(); var js = new System.Web.Script.Serialization.JavaScriptSerializer();
+        var keys = new[] { "わずかな", "誰だ", "男は答", "通さない", "雨の音" }; string page = Scene.Pages[0], clip = null; int pics = 0, texts = 0, slow = 0, code = 200; bool rain = false, chop = false; var clock = System.Diagnostics.Stopwatch.StartNew(); var js = new System.Web.Script.Serialization.JavaScriptSerializer();
         var l = new System.Net.HttpListener(); l.Prefixes.Add("http://localhost:18476/v1/"); l.Start();
         new Thread(() => { try { while (true) { var c = l.GetContext(); string q = new StreamReader(c.Request.InputStream, Encoding.UTF8).ReadToEnd(); bool pic = q.Contains("image_url"); string now = page; if (pic) pics++; else texts++; Thread.Sleep(slow); c.Response.StatusCode = code;
-            var o = Encoding.UTF8.GetBytes("{\"choices\":[{\"message\":{\"content\":" + js.Serialize(pic ? now : "译文" + Enumerable.Range(0, 5).OrderBy(i => q.LastIndexOf(keys[i])).Last() + "号") + "}}]}"); try { c.Response.OutputStream.Write(o, 0, o.Length); c.Response.Close(); } catch (Exception) { } } } catch (Exception) { } }) { IsBackground = true }.Start();
+            var o = Encoding.UTF8.GetBytes("{\"choices\":[{\"message\":{\"content\":" + js.Serialize(pic ? now : "译文" + Enumerable.Range(0, 5).OrderBy(i => q.LastIndexOf(keys[i])).Last() + "号") + "}" + (chop && !pic ? ",\"finish_reason\":\"length\"" : ",\"finish_reason\":\"stop\"") + "}]}"); try { c.Response.OutputStream.Write(o, 0, o.Length); c.Response.Close(); } catch (Exception) { } } } catch (Exception) { } }) { IsBackground = true }.Start();
         Shot.Fake = r => { using (var c = Scene.Crop(page, clock.ElapsedMilliseconds, rain)) { var b = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb); using (var g = Graphics.FromImage(b)) g.DrawImage(c, new Rectangle(0, 0, 1280, 170)); return b; } };
         Action<int> wait = ms => { var w = System.Diagnostics.Stopwatch.StartNew(); while (w.ElapsedMilliseconds < ms) { Application.DoEvents(); Thread.Sleep(5); } };
         var use = new Settings { Online = true, Url = "http://localhost:18476/v1", Model = "demo", Auto = false }; var main = Screen.PrimaryScreen.Bounds; var at = new Rectangle(main.X + 20, main.Y + main.Height / 2, 900, 170);
@@ -152,6 +152,7 @@ static class TestMain {
             press(3); string a = clip; press(4); Check("译文框上能复制译文和原文 " + a + " / " + clip.Replace("\r\n", "/"), a == "译文0号" && Plain(clip) == Plain(Scene.Pages[0]));
             app.bubble.Hover = true; using (var o = Snap(app.bubble, 1, Color.FromArgb(70, 90, 80))) o.Save(Path.Combine(dir, "ball-copied.png")); clip = null; var menu = (ContextMenuStrip)typeof(App).GetField("menu", Inner).GetValue(app); Func<string, ToolStripItem> item = n => menu.Items.Cast<ToolStripItem>().First(x => x.Text == n);
             Send(app.ball, "OnMouseDown", MouseButtons.Right, new Point(9, 9)); Send(app.ball, "OnMouseUp", MouseButtons.Right, new Point(9, 9)); Check("右键小球的菜单里有复制，能点", menu.Visible && item("复制译文").Enabled && item("复制原文").Enabled); item("复制译文").PerformClick(); wait(50); Check("菜单里复制也对", clip == "译文0号"); menu.Close(); wait(100);
+            chop = true; app.Redo(); done(); Check("没翻完会写明" + seen(), app.bubble.Words == "译文0号" + Engine.More); press(3); Check("复制时不带这句提醒", clip == "译文0号"); chop = false; app.Redo(); done(); Check("翻完了就没有提醒", app.bubble.Words == "译文0号"); news();
             // 自动翻译开着
             press(0); Check("点“自动翻译”就开了，小球变蓝圈", app.set.Auto && app.ball.Auto); wait(1500); Check("打开时字没变，不多翻一次 ", news() == 0);
             page = Scene.Pages[1]; wait(2500); int got = news(); Check("开着：翻页自动翻 " + got + seen(), got == 1 && app.bubble.Words == "译文1号"); pull(-12, 8); wait(1500); got = news(); Check("开着：拖完框线自动翻 " + got, got == 1);
@@ -188,10 +189,27 @@ static class TestMain {
         Check("长段落之间空一行，标题挨着正文", Engine.Paragraphs(h + "\n" + p + "\n" + p + "\n" + h) == h + "\n" + p + "\n\n" + p + "\n\n" + h);
         Check("短对话不动", Engine.Paragraphs("【花子】\n“真的吗？”\n“太好了！”") == "【花子】\n“真的吗？”\n“太好了！”"); Check("菜单不动", Engine.Paragraphs("保存\n读取\n退出") == "保存\n读取\n退出");
         Check("一句话折成几行时，不从中间拆开", Engine.Paragraphs(p.TrimEnd('。') + "\n" + p) == p.TrimEnd('。') + "\n" + p); Check("列表不拆开", Engine.Paragraphs("1. " + p + "\n2. " + p) == "1. " + p + "\n2. " + p); Check("本来就空了行的，不会空更多", Engine.Paragraphs(p + "\n\n\n" + p) == p + "\n\n" + p && Engine.Paragraphs("短\n\n短") == "短\n\n短");
+        string line = "这是一段比较长的正文，用来看看译文框放不放得下。", many = string.Concat(Enumerable.Repeat(line, 70)); // 1700 字左右，大约一整页
+        foreach (var scr in new[] { new Rectangle(0, 0, 1920, 1080), new Rectangle(0, 0, 2560, 1440) }) foreach (bool moved in new[] { false, true }) using (var v = new Bubble(new Settings { Moved = moved, Dx = 0, Dy = 0, W = 500, H = 100 })) {
+            var box = new Rectangle(100, 100, 700, 800); v.Words = many + Engine.More; v.Fit(box, scr); var big = v.Area; using (var g = Graphics.FromHwnd(IntPtr.Zero)) using (var f = new Font("Microsoft YaHei UI", v.Em * 0.7f, GraphicsUnit.Pixel)) { float tall = g.MeasureString(v.Words, f, (int)(big.Width - v.Em * 1.6f), StringFormat.GenericTypographic).Height; Check("一整页译文放得下 " + scr.Width + (moved ? " 调过大小 " : " 默认 ") + big + " 字高 " + (int)tall, scr.Contains(big) && tall < big.Height - v.Em * 1.4f); }
+            v.Words = line; v.Fit(box, scr); Check("换回短句就变回原来的宽度 " + v.Area.Width, !moved || v.Area.Width == Math.Max(500, (int)(v.Em * 15.4f)));
+        }
         const string few = "It runs at a fraction of the cost.";
         Check("看得出分数是编的", Engine.Invented(few, "成本只有四分之一。") && Engine.Invented(few, "成本只有 1/4。") && Engine.Invented(few + " Less than 1/4 the time.", "成本只有四分之一，时间不到 1/4。"));
         Check("原文真有分数时不误伤", !Engine.Invented("Less than 1/4 the cost.", "成本不到四分之一。") && !Engine.Invented("About 25% of them left.", "约四分之一的人走了。") && !Engine.Invented("Two-thirds of them, and half of us.", "他们的三分之二，我们的二分之一。") && !Engine.Invented("ten percent", "百分之十"));
         Check("“一小部分”“几分之一”不算编", !Engine.Invented(few, "成本只是一小部分。") && !Engine.Invented(few, "成本只有几分之一。"));
+    }
+    static void Page(string dir) {
+        string page = File.ReadAllText(Path.Combine(dir, "test", "long.txt")).Replace("\r", "").Trim(); var marks = new[] { "1911", "1924", "1938", "[九9] ?年", "1947", "1952", "1969", "1988", "52,?000|5.2 ?万|五万", "2021" };
+        using (var b = new Bitmap(720, 900, PixelFormat.Format24bppRgb)) {
+            using (var g = Graphics.FromImage(b)) using (var f = new Font("Times New Roman", 16, GraphicsUnit.Pixel)) { g.Clear(Color.White); g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias; float y = 10; foreach (string p in page.Split('\n')) { g.DrawString(p, f, Brushes.Black, new RectangleF(20, y, 680, 400)); y += g.MeasureString(p, f, 680).Height + 8; } }
+            var e = new Engine(new Settings()); var w = System.Diagnostics.Stopwatch.StartNew(); string s = e.Read(b, CancellationToken.None).Result; long ms = w.ElapsedMilliseconds; bool cut = e.Cut; string t = e.Translate(s, true, CancellationToken.None).Result;
+            Check("一整页认全了，差 " + Gap(Flat(s), Flat(page)) + " 个字，用了 " + ms + "ms", !cut && Gap(Flat(s), Flat(page)) < 40);
+            Check("十段都翻了，用了 " + (w.ElapsedMilliseconds - ms) + "ms，没翻到的：" + string.Join(" ", marks.Where(m => !Regex.IsMatch(t, m))), !e.Cut && marks.All(m => Regex.IsMatch(t, m)) && t.Split(new[] { "\n\n" }, StringSplitOptions.None).Length == 10);
+            Check("没把示范句抄进来 " + t.Substring(0, 30), !t.Contains("艾玛")); log.AppendLine(t);
+            int had = Engine.Long; Engine.Long = 600; e.Forget(); t = e.Translate(s, false, CancellationToken.None).Result; Engine.Long = had; Check("故意把上限压低，真的截断时会知道 " + t.Length + " 字", e.Cut);
+            t = e.Translate("Save and quit", false, CancellationToken.None).Result; bool stale = e.Cut; s = e.Read(b, CancellationToken.None).Result; Check("下一次认字后，没翻完的记号会清掉", !e.Cut);
+        }
     }
     static int Gap(string a, string b) { // 差几个字
         var d = new int[b.Length + 1]; for (int j = 0; j <= b.Length; j++) d[j] = j;
