@@ -1,4 +1,4 @@
-// 自测，不进正式程序。offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口
+// 自测，不进正式程序。offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.IO; using System.Linq; using System.Text; using System.Text.RegularExpressions; using System.Threading; using System.Windows.Forms;
 
 static class Scene {
@@ -37,7 +37,7 @@ static class TestMain {
     static string Plain(string t) { return Regex.Replace(t.Normalize(NormalizationForm.FormKC), @"[\s「」]", ""); }
     [STAThread] static int Main(string[] a) {
         Program.Prepare(); string dir = Application.StartupPath;
-        try { if (a[0] == "live") Live(dir); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
+        try { if (a[0] == "live") Live(dir, false); else if (a[0] == "web") Live(dir, true); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
         File.WriteAllText(Path.Combine(dir, a[0] + ".txt"), log.ToString(), new UTF8Encoding(false)); return bad;
     }
     static void Offline(string dir) {
@@ -106,11 +106,11 @@ static class TestMain {
     static string Flat(string t) { return Regex.Replace(Plain(t), "[\"“”'’【】]", ""); }
     static void Api(string dir) {
         var fresh = Settings.Load(); var js0 = new System.Web.Script.Serialization.JavaScriptSerializer(); Check("没有设置文件时全是默认，不带地址和 Key", !File.Exists(Settings.Path) && js0.Serialize(fresh) == js0.Serialize(new Settings()) && !fresh.Online && fresh.Url == "" && fresh.GetKey() == "");
-        string path = null, auth = null, body = null, reply = null; int code = 200, calls = 0; var queue = new Queue<string>();
+        string path = null, auth = null, body = null, reply = null; int code = 200, calls = 0; bool fussy = false; var queue = new Queue<string>();
         var l = new System.Net.HttpListener(); l.Prefixes.Add("http://localhost:18473/v1/"); l.Start();
         var th = new Thread(() => { try { while (true) { var c = l.GetContext(); calls++; path = c.Request.Url.AbsolutePath; auth = c.Request.Headers["Authorization"]; body = new StreamReader(c.Request.InputStream, Encoding.UTF8).ReadToEnd();
-            c.Response.StatusCode = code; var o = Encoding.UTF8.GetBytes(queue.Count > 0 ? "{\"choices\":[{\"message\":{\"content\":\"" + queue.Dequeue() + "\"}}]}" : reply ?? "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"<think>x</think>早上好，睡得好吗？\"}}]}"); c.Response.OutputStream.Write(o, 0, o.Length); c.Response.Close(); } } catch (Exception) { } }) { IsBackground = true }; th.Start();
-        var s = new Settings { Online = true, Url = "http://localhost:18473/v1/", Model = "demo" }; s.SetKey("test-key-123");
+            bool no = fussy && body.Contains("\"thinking\""); c.Response.StatusCode = no ? 400 : code; var o = no ? new byte[0] : Encoding.UTF8.GetBytes(queue.Count > 0 ? "{\"choices\":[{\"message\":{\"content\":\"" + queue.Dequeue() + "\"}}]}" : reply ?? "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"<think>x</think>早上好，睡得好吗？\"}}]}"); c.Response.OutputStream.Write(o, 0, o.Length); c.Response.Close(); } } catch (Exception) { } }) { IsBackground = true }; th.Start();
+        var s = new Settings { Online = true, Url = "http://localhost:18473/v1/", Model = "demo", LocalRead = true }; s.SetKey("test-key-123");
         Check("Key 加密保存", s.GetKey() == "test-key-123" && !new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(s).Contains("test-key-123"));
         s.Save(); var back = Settings.Load(); Check("设置存得下、读得回", back.Online && back.Url == s.Url && back.GetKey() == "test-key-123"); File.Delete(Settings.Path);
         var e = new Engine(s); string t = e.Translate("おはよう、よく眠れた？", false, CancellationToken.None).Result;
@@ -131,6 +131,23 @@ static class TestMain {
         queue.Enqueue("回来。"); t = e.Translate("Come back now.", true, CancellationToken.None).Result; Check("怪话没有被记住", t == "回来。" && !body.Contains("被要求"));
         code = 401; string m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("Key 不对会说清楚：" + m, m.Contains("Key"));
         s.Url = "http://example.com/v1"; m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("不加密的地址不发：" + m, m.Contains("https"));
+        // 在线认字：把本机 Qwen 指到不存在的地址，碰一下就会报错
+        s.Url = "http://localhost:18473/v1"; code = 200; string home = Engine.Ollama; Engine.Ollama = "http://127.0.0.1:9"; Func<Bitmap, string> read = pic => { try { return e.Read(pic, CancellationToken.None).Result; } catch (AggregateException x) { return x.InnerException.GetType().Name + "：" + x.InnerException.Message; } };
+        using (var pic = Scene.Crop(Scene.Pages[1], 0, false)) {
+            Check("老设置没有这一项时，默认在线认字", new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Settings>("{\"Online\":true}").WebRead && !new Settings().WebRead);
+            calls = 0; string z = read(pic); Check("选了本机认字，截图就不发出去：" + z, calls == 0 && z.Contains("Ollama"));
+            s.LocalRead = false; queue.Enqueue("「……誰だ、お前は」"); z = read(pic); var sent = Regex.Match(body.Replace("\\/", "/"), "\"image_url\":\\{\"url\":\"data:image/png;base64,([^\"]+)\"");
+            bool same = false; if (sent.Success) using (var ms = new MemoryStream(Convert.FromBase64String(sent.Groups[1].Value))) using (var got = new Bitmap(ms)) same = got.Size == pic.Size && got.GetPixel(120, 40) == pic.GetPixel(120, 40);
+            Check("在线认字：发的就是框住的那块图，不碰 Ollama", z == "「……誰だ、お前は」" && calls == 1 && same);
+            queue.Enqueue("NONE"); z = read(pic); Check("没字的图 " + z, z.StartsWith("NoText"));
+            queue.Enqueue("抱歉，我无法查看图片。"); z = read(pic); Check("模型看不了图会说清楚 " + z, z.Contains("看不了图")); Check("正常台词不误伤", !Engine.NoEyes("I don't see him anywhere.") && !Engine.NoEyes("この画像は誰が撮ったの？"));
+            code = 400; reply = "{\"error\":{\"message\":\"image not supported\"}}"; calls = 0; z = read(pic); Check("接口不收图 " + z, z.Contains("看不了图") && z.Contains("not supported") && calls == 1); reply = null;
+            e.Quiet = u => true; fussy = true; code = 200; calls = 0; queue.Enqueue("あ"); z = read(pic); int once = calls; queue.Enqueue("い"); string z2 = read(pic); Check("看图不许关“思考”时，自动去掉再发，下次直接发对", z == "あ" && once == 2 && z2 == "い" && calls == 3); fussy = false; e.Quiet = Engine.NoThink;
+            using (var app = new App(s)) { var h = app.Handle; var d = app.desk; d.StartPosition = FormStartPosition.Manual; d.Location = new Point(-4000, -4000); d.Show(); app.WarmUp(); Application.DoEvents(); queue.Enqueue("おはよう、よく眠れた？"); calls = 0;
+                var job = d.Check(); var w = System.Diagnostics.Stopwatch.StartNew(); while (!job.IsCompleted && w.ElapsedMilliseconds < 20000) { Application.DoEvents(); Thread.Sleep(10); } Application.DoEvents();
+                Check("测试连接连看图一起试 " + d.LinkText.Replace("\n", " | "), calls == 2 && d.LinkText.Contains("已连通") && d.LinkText.Contains("看图认出：おはよう")); using (var o = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(o, new Rectangle(Point.Empty, d.Size)); o.Save(Path.Combine(dir, "desk-web.png")); } }
+        }
+        s.LocalRead = true; Engine.Ollama = home;
         // 设置窗口里的连接状态
         s.Url = "http://localhost:18473/v1"; code = 200;
         using (var app = new App(s)) { var h = app.Handle; var d = app.desk; d.StartPosition = FormStartPosition.Manual; d.Location = new Point(-4000, -4000); d.Show(); Application.DoEvents();
@@ -152,9 +169,15 @@ static class TestMain {
             using (var o = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(o, new Rectangle(Point.Empty, d.Size)); o.Save(Path.Combine(dir, "desk.png")); } Check("设置窗口能打开 " + d.Size, true);
             using (var o = new Bitmap(420, 120)) using (var g = Graphics.FromImage(o)) { g.Clear(Color.FromArgb(70, 90, 80)); int x = 10; foreach (int n in new[] { 16, 20, 24, 32, 48 }) using (var ic = App.SmallIcon(n)) { Check("图标尺寸 " + n, ic.Width == n); g.DrawIcon(ic, x, 10); x += n + 12; } app.ball.Area = new Rectangle(0, 0, 65, 65); using (var bb = app.ball.Draw()) g.DrawImage(bb, 260, 10); o.Save(Path.Combine(dir, "icons.png")); } }
     }
-    static void Live(string dir) {
-        var scr = Screen.PrimaryScreen.Bounds; var clock = System.Diagnostics.Stopwatch.StartNew(); var got = new List<string>();
-        using (var game = new FakeGame()) using (var app = new App(new Settings())) {
+    static void Live(string dir, bool web) {
+        var clock = System.Diagnostics.Stopwatch.StartNew(); var use = new Settings(); FakeGame seen = null; int pics = 0; var trace = new StringBuilder();
+        if (web) { Engine.Ollama = "http://127.0.0.1:9"; use = new Settings { Online = true, Url = "http://localhost:18475/v1", Model = "demo" }; var js = new System.Web.Script.Serialization.JavaScriptSerializer();
+            var l = new System.Net.HttpListener(); l.Prefixes.Add("http://localhost:18475/v1/"); l.Start();
+            new Thread(() => { try { while (true) { var c = l.GetContext(); string q = new StreamReader(c.Request.InputStream, Encoding.UTF8).ReadToEnd(); bool pic = q.Contains("image_url"); if (pic) pics++; lock (trace) trace.Append(clock.ElapsedMilliseconds + (pic ? "图 " : "文 ")); Thread.Sleep(600);
+                var o = Encoding.UTF8.GetBytes("{\"choices\":[{\"message\":{\"content\":" + js.Serialize(pic ? seen.Page : "假接口的译文") + "}}]}"); c.Response.OutputStream.Write(o, 0, o.Length); c.Response.Close(); } } catch (Exception) { } }) { IsBackground = true }.Start(); }
+        var scr = Screen.PrimaryScreen.Bounds; var got = new List<string>();
+        using (var game = new FakeGame()) using (var app = new App(use)) {
+            seen = game;
             game.Location = new Point(scr.X + Math.Max(0, (scr.Width - 1280) / 2), scr.Y + Math.Max(0, (scr.Height - 720) / 2)); game.Show(); game.Turn(Scene.Pages[0]);
             app.AnyFront = true; app.Translated = (s, t) => { got.Add(Plain(s)); log.AppendLine(clock.ElapsedMilliseconds + "ms " + s.Replace("\n", "/") + " -> " + t.Replace("\n", "/")); };
             Func<string, bool> last = p => got.Count > 0 && got[got.Count - 1] == Plain(p);
@@ -172,7 +195,7 @@ static class TestMain {
             at(34000, () => { Check("画面没翻页就不重复翻 " + (got.Count - count), got.Count == count); count = got.Count; app.bubble.Hover = true; app.bubble.Render(); snap("live3.png");
                 var b = app.bubble.Buttons()[1]; typeof(Bubble).GetMethod("Clicked", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(app.bubble, new object[] { new Point(b.X + b.Width / 2, b.Y + b.Height / 2) }); });
             at(38000, () => { Check("点“重新翻译”真的重翻了一次 " + (got.Count - count), got.Count == count + 1 && last(Scene.Pages[4]) && !app.bubble.Dim); count = got.Count; game.Turn(Scene.Pages[1]); });
-            at(42000, () => { Check("重翻之后，翻页照样自动翻", got.Count == count + 1 && last(Scene.Pages[1])); Application.ExitThread(); });
+            at(42000, () => { Check("重翻之后，翻页照样自动翻", got.Count == count + 1 && last(Scene.Pages[1])); if (web) Check("全程没用本机 Qwen，一共发了 " + pics + " 张图", pics >= 6 && pics <= 9); if (web) lock (trace) log.AppendLine("请求时间 " + trace + " 译文框：" + app.bubble.Words + " 淡=" + app.bubble.Dim); Application.ExitThread(); });
             var t1 = new System.Windows.Forms.Timer { Interval = 50 }; t1.Tick += delegate { while (step < plan.Count && clock.ElapsedMilliseconds >= plan[step].Key) plan[step++].Value(); }; t1.Start();
             Application.Run(); t1.Dispose();
         }
