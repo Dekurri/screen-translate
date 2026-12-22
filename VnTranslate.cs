@@ -53,9 +53,28 @@ class NoText : UserError { public NoText(string m) : base(m) { } }
 /// 认字 + 翻译
 class Engine {
     const string Model = "qwen3.5:4b";
-    const string ReadAsk = "これは日本語ゲームの画面です。一番上の行から最後の行まで、話者の名前やかぎ括弧「」も含めて、画像の中の日本語をそのまま正確に書き写してください。漢字の横や上にある小さなふりがなは書かないでください。文章だけを出力してください。画像に文字が一つもない場合だけ、NONE と出力してください。";
-    const string Role = "你是日文视觉小说的译者。把用户发来的日文翻译成自然、口语化的简体中文，保留人物的语气。前面的对话是上文，只用来理解人物和情节。只输出这一段的译文，不要解释，不要保留日文假名。";
-    static readonly Regex Kana = new Regex("[\u3041-\u3096\u30a1-\u30fa]");
+    public static string ReadAsk = "画像の中の文字を、書かれている言語のまま（日本語・英語・韓国語など）、一番上の行から最後の行まで、話者の名前や引用符・かぎ括弧「」も含めて、そのまま正確に書き写してください。翻訳はしないでください。漢字の横や上にある小さなふりがなは書かないでください。文章だけを出力してください。画像に文字が一つもない場合だけ、NONE と出力してください。";
+    const string RoleJa = "你是日文视觉小说的译者。把用户发来的日文翻译成自然、口语化的简体中文，保留人物的语气。前面的对话是上文，只用来理解人物和情节。只输出这一段的译文，不要解释，不要保留日文假名。";
+    const string RoleOther = "你是游戏和软件界面的译者。把用户发来的{0}翻译成自然、口语化的简体中文，保留人物的语气；菜单和按钮译得简短，一行对一行。前面的对话是上文，只用来理解人物和情节。只输出这一段的译文，不要解释，不要保留{0}原文。";
+    static readonly Regex Kana = new Regex("[\u3041-\u3096\u30a1-\u30fa]"), Hangul = new Regex("[\uac00-\ud7a3]"), Latin = new Regex("[A-Za-z]"), Han = new Regex("[\u4e00-\u9fff]");
+
+    /// 看文字种类认语言。日文、韩文里常夹英文，所以只要有一小部分假名或谚文，就不算英文
+    public static string Lang(string s) {
+        int ja = Kana.Matches(s).Count, ko = Hangul.Matches(s).Count, en = Latin.Matches(s).Count;
+        if (ko > ja && ko * 8 >= en) return "韩文";
+        if (ja > 0 && ja * 8 >= en) return "日文";
+        return en > Han.Matches(s).Count * 2 ? "英文" : "日文"; // 只有汉字的，多半是日文人名、地名
+    }
+    static string Role(string lang) { return lang == "日文" ? RoleJa : string.Format(RoleOther, lang); }
+    static string[] Sample(string lang) {
+        return lang == "英文" ? new[] { "Emma\n\"Wait, really? Yay!\"", "艾玛\n“诶，真的吗？太好了！”" }
+            : lang == "韩文" ? new[] { "수아\n\"어, 정말? 만세!\"", "秀雅\n“诶，真的吗？太好了！”" }
+            : new[] { "【花子】\n「えっ、本当に？　やったあ！」", "【花子】\n“诶，真的吗？太好了！”" };
+    }
+    /// 模型偶尔会把原文原样吐回来
+    static bool Untranslated(string lang, string src, string t) {
+        return lang == "英文" ? !Han.IsMatch(t) && Regex.IsMatch(src, "[A-Za-z]+[^A-Za-z]+[A-Za-z]+") : (lang == "韩文" ? Hangul : Kana).Matches(t).Count > 2;
+    }
     readonly HttpClient http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(120) };
     readonly HttpClient far = new HttpClient { Timeout = TimeSpan.FromSeconds(60) }; readonly Settings set;
     public Engine(Settings s) { set = s; }
@@ -101,6 +120,8 @@ class Engine {
             return s.Length == 0 ? "" : "：" + (s.Length > 70 ? s.Substring(0, 70) + "…" : s);
         } catch (Exception) { return ""; }
     }
+    /// DeepSeek 默认先思考再回答，翻一句话用不着。别家不认这个字段，所以只对它的官方地址发
+    public static bool NoThink(Uri to) { return to.Host == "api.deepseek.com"; }
     /// 在线翻译：OpenAI 兼容接口。只发文字
     async Task<string> Send(List<object> messages, CancellationToken stop) {
         string url = set.Url.TrimEnd('/'), key = set.GetKey(); Uri to;
@@ -108,7 +129,9 @@ class Engine {
         if (!url.EndsWith("/chat/completions")) url += "/chat/completions";
         if (!Uri.TryCreate(url, UriKind.Absolute, out to) || !(to.Scheme == "https" || to.Scheme == "http" && to.IsLoopback)) throw new UserError("接口地址要以 https:// 开头。");
         var js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }; string text; int code;
-        var req = new HttpRequestMessage(HttpMethod.Post, to) { Content = new StringContent(js.Serialize(new Dictionary<string, object> { { "model", set.Model }, { "messages", messages }, { "stream", false } }), Encoding.UTF8, "application/json") };
+        var ask = new Dictionary<string, object> { { "model", set.Model }, { "messages", messages }, { "stream", false } };
+        if (NoThink(to)) ask["thinking"] = new Dictionary<string, object> { { "type", "disabled" } };
+        var req = new HttpRequestMessage(HttpMethod.Post, to) { Content = new StringContent(js.Serialize(ask), Encoding.UTF8, "application/json") };
         if (key.Length > 0) req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + key);
         try { using (var res = await far.SendAsync(req, stop).ConfigureAwait(false)) { code = (int)res.StatusCode; text = await res.Content.ReadAsStringAsync().ConfigureAwait(false); } }
         catch (HttpRequestException) { throw new UserError("连不上在线接口，检查一下网络和接口地址。"); }
@@ -126,7 +149,7 @@ class Engine {
 
     /// 设置窗口里试一句：不带上文，也不用记住的旧译文，每次都真的去问
     public async Task<string> Try(string src) {
-        string t = await Ask(new List<object> { Msg("system", Role), Msg("user", src) }, CancellationToken.None).ConfigureAwait(false);
+        string t = await Ask(new List<object> { Msg("system", Role(Lang(src))), Msg("user", src) }, CancellationToken.None).ConfigureAwait(false);
         if (t.Length == 0) throw new UserError("接口有回应，但没给译文。换个模型试试。"); return t;
     }
 
@@ -145,16 +168,16 @@ class Engine {
         string[][] past;
         lock (history) past = history.ToArray();
         if (past.Length > 0 && past[past.Length - 1][0] == src) return past[past.Length - 1][1];
-        var msgs = new List<object> { Msg("system", Role) };
-        msgs.Add(Msg("user", "【花子】\n「えっ、本当に？　やったあ！」")); msgs.Add(Msg("assistant", "【花子】\n“诶，真的吗？太好了！”"));
+        string lang = Lang(src), role = Role(lang); var eg = Sample(lang);
+        var msgs = new List<object> { Msg("system", role), Msg("user", eg[0]), Msg("assistant", eg[1]) };
         foreach (var p in past) { msgs.Add(Msg("user", p[0])); msgs.Add(Msg("assistant", p[1])); }
         msgs.Add(Msg("user", src));
         string t = await Ask(msgs, stop).ConfigureAwait(false);
-        if (Kana.Matches(t).Count > 2) // 偶尔会把日文原样吐回来：去掉上文，说得更直接，再试一次
-            t = await Ask(new List<object> { Msg("system", Role), Msg("user", "把下面的日文翻译成简体中文，只输出中文：\n" + src) }, stop).ConfigureAwait(false);
+        if (Untranslated(lang, src, t)) // 去掉上文，说得更直接，再试一次
+            t = await Ask(new List<object> { Msg("system", role), Msg("user", "把下面的" + lang + "翻译成简体中文，只输出中文：\n" + src) }, stop).ConfigureAwait(false);
         bool open = false; t = Regex.Replace(t, "[\"“”]", m => (open = !open) ? "“" : "”"); // 模型偶尔把引号配错
         if (t.Length == 0) throw new UserError("没拿到译文，请再按一次 F8。");
-        if (remember && Kana.Matches(t).Count <= 2) lock (history) {
+        if (remember && !Untranslated(lang, src, t)) lock (history) {
             if (history.Count > 0 && src.StartsWith(history[history.Count - 1][0])) history.RemoveAt(history.Count - 1); // 上次只截到半句，换成整句
             history.Add(new[] { src, t }); if (history.Count > 3) history.RemoveAt(0); }
         return t;
@@ -366,7 +389,7 @@ class Ball : Floating {
 class Bubble : Floating {
     public readonly Settings Look; public float Em = 24; // 1 倍字号对应的像素
     public string Words = ""; public bool Dim; bool hover; int hot = -1;
-    public event Action<int> Pressed; // 0 自动 1 重框 2 样式 3 收起
+    public event Action<int> Pressed; // 0 自动 1 重框 2 设置 3 收起
     readonly System.Windows.Forms.Timer leave = new System.Windows.Forms.Timer { Interval = 250 };
     static readonly StringFormat Format = MakeFormat();
     static StringFormat MakeFormat() { var f = new StringFormat(StringFormat.GenericTypographic); f.FormatFlags &= ~(StringFormatFlags.LineLimit | StringFormatFlags.NoClip); f.Trimming = StringTrimming.None; return f; }
@@ -411,14 +434,14 @@ class Bubble : Floating {
         return new Rectangle(new Point(x, top ? scr.Top + gap : scr.Bottom - s.Height - gap), s);
     }
 
-    string[] Labels { get { return new[] { Look.Auto ? "自动翻译 开" : "自动翻译 关", "重新框", "样式", "收起" }; } }
+    string[] Labels { get { return new[] { Look.Auto ? "自动翻译 开" : "自动翻译 关", "重新框", "设置", "收起" }; } }
     Rectangle[] Buttons() {
         var r = new Rectangle[4]; float k = Em * 0.62f, right = Area.Width - Em * 0.4f; var t = Labels;
         for (int i = 3; i >= 0; i--) { float w = k * (t[i].Length - (i == 0 ? 0.5f : 0)) + k * 1.1f; right -= w; r[i] = Rectangle.Round(new RectangleF(right, Em * 0.12f, w, Em * 1.0f)); right -= k * 0.25f; }
         return r;
     }
     int ButtonAt(Point p) { var b = Buttons(); for (int i = 0; i < b.Length; i++) if (b[i].Contains(p)) return i; return -1; }
-    public Point UnderStyle { get { var b = Buttons()[2]; return new Point(Area.X + b.X, Area.Y + b.Bottom); } }
+    public Point UnderMenu { get { var b = Buttons()[2]; return new Point(Area.X + b.X, Area.Y + b.Bottom); } }
     protected override int EdgeAt(Point p) {
         int g = Math.Max(7, (int)(Em * 0.35f)), e = 0;
         if (p.X < g) e |= 1; else if (p.X >= Area.Width - g) e |= 2;
@@ -604,7 +627,7 @@ class App : Form {
         ball.Dropped += () => { ball.Area = Floating.Inside(ball.Area, Screen.FromRectangle(ball.Area).Bounds); ball.Render(); set.BallMoved = true; set.BallX = ball.Area.X; set.BallY = ball.Area.Y; set.Save(); };
         bubble.MouseUp += (o, e) => { if (e.Button == MouseButtons.Right) OpenMenu(Cursor.Position); };
         bubble.Dropped += Remember;
-        bubble.Pressed += b => { if (b == 0) SetAuto(!set.Auto); else if (b == 1) Pick(true); else if (b == 2) OpenMenu(bubble.UnderStyle); else Collapse(); };
+        bubble.Pressed += b => { if (b == 0) SetAuto(!set.Auto); else if (b == 1) Pick(true); else if (b == 2) OpenMenu(bubble.UnderMenu); else Collapse(); };
         tick.Tick += delegate { Watch(); }; desk = new Desk(this, LoadPicture());
         engine.Link = (ok, t) => { try { if (IsHandleCreated) BeginInvoke((Action)(() => { if (!desk.IsDisposed) desk.Linked(ok, t); })); } catch (InvalidOperationException) { } };
     }

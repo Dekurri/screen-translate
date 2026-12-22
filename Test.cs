@@ -1,4 +1,4 @@
-// 自测，不进正式程序。offline：只算不上屏；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口
+// 自测，不进正式程序。offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.IO; using System.Linq; using System.Text; using System.Text.RegularExpressions; using System.Threading; using System.Windows.Forms;
 
 static class Scene {
@@ -37,7 +37,7 @@ static class TestMain {
     static string Plain(string t) { return Regex.Replace(t.Normalize(NormalizationForm.FormKC), @"[\s「」]", ""); }
     [STAThread] static int Main(string[] a) {
         Program.Prepare(); string dir = Application.StartupPath;
-        try { if (a[0] == "live") Live(dir); else if (a[0] == "api") Api(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
+        try { if (a[0] == "live") Live(dir); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
         File.WriteAllText(Path.Combine(dir, a[0] + ".txt"), log.ToString(), new UTF8Encoding(false)); return bad;
     }
     static void Offline(string dir) {
@@ -76,7 +76,35 @@ static class TestMain {
             Check("真游戏截图认字 " + t0.ElapsedMilliseconds + "ms " + s.Replace("\n", "/") + " -> " + t, Plain(s) == Plain(Scene.Pages[0]));
         }
     }
+    static int Gap(string a, string b) { // 差几个字
+        var d = new int[b.Length + 1]; for (int j = 0; j <= b.Length; j++) d[j] = j;
+        for (int i = 1; i <= a.Length; i++) { int up = d[0]; d[0] = i; for (int j = 1; j <= b.Length; j++) { int old = d[j]; d[j] = Math.Min(Math.Min(d[j] + 1, d[j - 1] + 1), up + (a[i - 1] == b[j - 1] ? 0 : 1)); up = old; } } return d[b.Length];
+    }
+    static void Lang(string dir) {
+        foreach (var x in new[] { "日文|「……誰だ、お前は」", "日文|美咲", "日文|「Welcome to Cafe Luna」と書いてある", "日文|HP回復", "英文|Save and quit", "英文|...But I'm glad you came.", "英文|Tokyo Station (東京駅)", "英文|Language: 日本語 / English / Français", "韩文|저장하기", "韩文|Wi-Fi 비밀번호 알아?" }) {
+            var q = x.Split('|'); Check("认语言 " + x + " = " + Engine.Lang(q[1]), Engine.Lang(q[1]) == q[0]); }
+        foreach (string page in new[] { "\"You're late! I've been waiting\nfor half an hour.\"", "I told myself I didn't care." }) { var w = new Watcher(); int hits = 0; long first = -1, typed = page.Length * 40;
+            for (long t = 0; t < 8000; t += 200) using (var b = Scene.Crop(page.Substring(0, (int)Math.Min(page.Length, t / 40)), t, true)) if (w.Feed(b, t)) { hits++; if (first < 0) first = t; }
+            Check("英文也等打完才翻，打完" + typed + "ms，触发" + first + "ms，次数" + hits, hits == 1 && first >= typed - 40); }
+        using (var v = new Bubble(new Settings())) using (var o = new Bitmap(1000, 260)) using (var g = Graphics.FromImage(o)) { g.Clear(Color.FromArgb(70, 90, 80)); v.Words = "你来晚了！我都等了半个小时。"; v.Hover = true; v.Fit(new Rectangle(40, 700, 900, 150), new Rectangle(0, 0, 1561, 1200)); using (var d = v.Draw()) g.DrawImage(d, 20, 20); o.Save(Path.Combine(dir, "buttons.png")); }
+        string now = Engine.ReadAsk, old = Path.Combine(dir, "old-ask.txt"); // 有 old-ask.txt 就把旧要求也跑一遍，方便对比
+        var sum = new Dictionary<string, int>();
+        foreach (string f in Directory.GetFiles(Path.Combine(dir, "test"), "*.png").OrderBy(x => int.Parse(Path.GetFileName(x).Split('-')[0]))) {
+            string name = Path.GetFileNameWithoutExtension(f), want = Flat(File.ReadAllText(Path.ChangeExtension(f, ".txt")));
+            foreach (string which in File.Exists(old) ? new[] { "旧", "新" } : new[] { "新" }) {
+                Engine.ReadAsk = which == "旧" ? File.ReadAllText(old).Trim() : now; var e = new Engine(new Settings()); var t0 = System.Diagnostics.Stopwatch.StartNew(); string s = "", t = "";
+                using (var b = new Bitmap(f)) try { s = e.Read(b, CancellationToken.None).Result; } catch (AggregateException x) { if (!(x.InnerException is NoText)) throw; }
+                long ms = t0.ElapsedMilliseconds; int gap = Gap(Flat(s), want); if (s.Length > 0) t = e.Translate(s, false, CancellationToken.None).Result;
+                string line = which + " " + name + " 差" + gap + "字 认字" + ms + "ms 共" + t0.ElapsedMilliseconds + "ms " + (s.Length > 0 ? Engine.Lang(s) : "没字") + " | " + s.Replace("\n", "/") + " -> " + t.Replace("\n", "/");
+                int had; sum.TryGetValue(which, out had); sum[which] = had + gap;
+                if (which == "旧") log.AppendLine("对比 " + line); else Check(line, gap <= Math.Max(1, want.Length / 25) && (want.Length == 0) == (t.Length == 0) && Engine.Lang(want) == Engine.Lang(s.Length > 0 ? s : want) && !Regex.IsMatch(t, "[\u3041-\u3096\u30a1-\u30fa\uac00-\ud7a3]{2}") && (t.Length == 0 || Regex.IsMatch(t, "[\u4e00-\u9fff]")));
+            }
+        }
+        Engine.ReadAsk = now; foreach (var k in sum) log.AppendLine(k.Key + "要求一共差 " + k.Value + " 个字");
+    }
+    static string Flat(string t) { return Regex.Replace(Plain(t), "[\"“”'’【】]", ""); }
     static void Api(string dir) {
+        var fresh = Settings.Load(); var js0 = new System.Web.Script.Serialization.JavaScriptSerializer(); Check("没有设置文件时全是默认，不带地址和 Key", !File.Exists(Settings.Path) && js0.Serialize(fresh) == js0.Serialize(new Settings()) && !fresh.Online && fresh.Url == "" && fresh.GetKey() == "");
         string path = null, auth = null, body = null, reply = null; int code = 200;
         var l = new System.Net.HttpListener(); l.Prefixes.Add("http://localhost:18473/v1/"); l.Start();
         var th = new Thread(() => { try { while (true) { var c = l.GetContext(); path = c.Request.Url.AbsolutePath; auth = c.Request.Headers["Authorization"]; body = new StreamReader(c.Request.InputStream, Encoding.UTF8).ReadToEnd();
@@ -87,6 +115,8 @@ static class TestMain {
         var e = new Engine(s); string t = e.Translate("おはよう、よく眠れた？", false, CancellationToken.None).Result;
         Check("在线翻译：地址、Key、回答都对", t == "早上好，睡得好吗？" && path == "/v1/chat/completions" && auth == "Bearer test-key-123");
         Check("在线翻译：只发文字不发图", body.Contains("demo") && !body.Contains("images") && !body.Contains("image_url"));
+        Check("“不思考”只发给 DeepSeek 官方", !body.Contains("thinking") && Engine.NoThink(new Uri("https://api.deepseek.com/v1/chat/completions")) && !Engine.NoThink(new Uri("https://api.openai.com/v1/chat/completions")) && !Engine.NoThink(new Uri("https://api.deepseek.com.example.com/v1")));
+        Check("日文用日文的要求", body.Contains("日文") && !body.Contains("英文")); t = e.Translate("Save and quit", false, CancellationToken.None).Result; Check("英文自动换成英文的要求", body.Contains("英文") && !body.Contains("日文")); t = e.Translate("저장하기", false, CancellationToken.None).Result; Check("韩文自动换成韩文的要求", body.Contains("韩文") && !body.Contains("日文"));
         code = 401; string m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("Key 不对会说清楚：" + m, m.Contains("Key"));
         s.Url = "http://example.com/v1"; m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("不加密的地址不发：" + m, m.Contains("https"));
         // 设置窗口里的连接状态
