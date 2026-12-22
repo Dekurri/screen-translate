@@ -84,11 +84,11 @@ class Engine {
         return new Dictionary<string, object> { { "role", role }, { "content", text } };
     }
 
-    async Task<string> Chat(List<object> messages, CancellationToken stop) {
+    async Task<string> Chat(List<object> messages, CancellationToken stop, double heat = 0) {
         var js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         string body = js.Serialize(new Dictionary<string, object> {
             { "model", Model }, { "stream", false }, { "think", false }, { "keep_alive", "30m" }, { "messages", messages },
-            { "options", new Dictionary<string, object> { { "temperature", 0 }, { "num_predict", 600 } } } });
+            { "options", new Dictionary<string, object> { { "temperature", heat }, { "num_predict", 600 } } } });
         HttpResponseMessage res; string text;
         try {
             res = await http.PostAsync("http://127.0.0.1:11434/api/chat", new StringContent(body, Encoding.UTF8, "application/json"), stop).ConfigureAwait(false);
@@ -145,7 +145,7 @@ class Engine {
             return Regex.Replace(((Dictionary<string, object>)c["message"])["content"] as string ?? "", "<think>.*?</think>", "", RegexOptions.Singleline).Trim();
         } catch (Exception) { throw new UserError("在线接口的回答看不懂，可能不是 OpenAI 兼容接口。"); }
     }
-    Task<string> Ask(List<object> m, CancellationToken stop) { return set.Online ? Remote(m, stop) : Chat(m, stop); }
+    Task<string> Ask(List<object> m, CancellationToken stop, double heat = 0) { return set.Online ? Remote(m, stop) : Chat(m, stop, heat); }
 
     /// 设置窗口里试一句：不带上文，也不用记住的旧译文，每次都真的去问
     public async Task<string> Try(string src) {
@@ -164,15 +164,26 @@ class Engine {
         return s;
     }
 
-    public async Task<string> Translate(string src, bool remember, CancellationToken stop) {
-        string[][] past;
+    /// 模型回的是“我被要求翻译日文……”这类解释，不是译文。原文本来就在说翻译、语言的不算
+    public static bool Excuse(string src, string t) {
+        if (Regex.IsMatch(src, "translat|language|japanese|english|korean|翻訳|通訳|訳|日本語|英語|韓国語|번역|일본어|영어|한국어", RegexOptions.IgnoreCase)) return false;
+        return Regex.IsMatch(t, "(被要求|要求我|让我|请我|我的任务|我只能|我无法|我不能|无法|需要).{0,12}(翻译|译成|译文)|(提供|发送|发来|给出|输入).{0,12}(日文|日语|英文|英语|韩文|韩语|原文|文本)|(不是|并非|而非|而不是|没有).{0,6}(日文|日语|英文|英语|韩文|韩语)|作为.{0,8}(译者|翻译|语言模型)");
+    }
+
+    /// again：用户嫌译得不对，丢掉上文，真的重新问一次
+    public async Task<string> Translate(string src, bool remember, CancellationToken stop, bool again = false) {
+        if (again) Forget(); double heat = again ? 0.6 : 0; string[][] past;
         lock (history) past = history.ToArray();
         if (past.Length > 0 && past[past.Length - 1][0] == src) return past[past.Length - 1][1];
         string lang = Lang(src), role = Role(lang); var eg = Sample(lang);
         var msgs = new List<object> { Msg("system", role), Msg("user", eg[0]), Msg("assistant", eg[1]) };
         foreach (var p in past) { msgs.Add(Msg("user", p[0])); msgs.Add(Msg("assistant", p[1])); }
         msgs.Add(Msg("user", src));
-        string t = await Ask(msgs, stop).ConfigureAwait(false);
+        string t = await Ask(msgs, stop, heat).ConfigureAwait(false);
+        if (Excuse(src, t)) { // 上文可能已经带偏了，一起丢掉，换个说法再试一次
+            Forget(); t = await Ask(new List<object> { Msg("user", "把下面的文字翻译成简体中文，已经是中文就照抄。只输出结果，不要解释：\n" + src) }, stop).ConfigureAwait(false);
+            if (Excuse(src, t)) throw new UserError("这句没翻出来。点“重新翻译”再试一次。");
+        }
         if (Untranslated(lang, src, t)) // 去掉上文，说得更直接，再试一次
             t = await Ask(new List<object> { Msg("system", role), Msg("user", "把下面的" + lang + "翻译成简体中文，只输出中文：\n" + src) }, stop).ConfigureAwait(false);
         bool open = false; t = Regex.Replace(t, "[\"“”]", m => (open = !open) ? "“" : "”"); // 模型偶尔把引号配错
@@ -389,7 +400,7 @@ class Ball : Floating {
 class Bubble : Floating {
     public readonly Settings Look; public float Em = 24; // 1 倍字号对应的像素
     public string Words = ""; public bool Dim; bool hover; int hot = -1;
-    public event Action<int> Pressed; // 0 自动 1 重框 2 设置 3 收起
+    public event Action<int> Pressed; // 0 自动 1 重新翻译 2 重框 3 设置 4 收起
     readonly System.Windows.Forms.Timer leave = new System.Windows.Forms.Timer { Interval = 250 };
     static readonly StringFormat Format = MakeFormat();
     static StringFormat MakeFormat() { var f = new StringFormat(StringFormat.GenericTypographic); f.FormatFlags &= ~(StringFormatFlags.LineLimit | StringFormatFlags.NoClip); f.Trimming = StringTrimming.None; return f; }
@@ -401,7 +412,7 @@ class Bubble : Floating {
     public bool Hover { get { return hover; } set { hover = value; } }
     int Pad { get { return (int)(Em * 0.8f); } }
     int Strip { get { return (int)(Em * 1.15f); } } // 顶上一条留给按钮，平时空着
-    protected override Size Least { get { return new Size((int)(Em * 13), (int)(Em * 3.4f)); } }
+    protected override Size Least { get { return new Size((int)(Em * 15.2f), (int)(Em * 3.4f)); } }
 
     Font MakeFont(float k) { return new Font("Microsoft YaHei UI", Em * k, GraphicsUnit.Pixel); }
     static readonly Bitmap Scratch = new Bitmap(1, 1);
@@ -413,7 +424,7 @@ class Bubble : Floating {
         Em = Math.Max(16f, scr.Height / 46f);
         if (pressed) return;
         if (Look.Moved) {
-            var r = new Rectangle(box.X + Look.Dx, box.Y + Look.Dy, Look.W, Look.H);
+            var r = new Rectangle(box.X + Look.Dx, box.Y + Look.Dy, Math.Max(Look.W, Least.Width), Look.H);
             int need = (int)Tall(Look.Font * 0.7f, r.Width) + Strip + Pad; // 字缩到七成还放不下，才临时长高
             if (need > r.Height) r.Height = need;
             Area = Inside(r, scr); return;
@@ -434,14 +445,14 @@ class Bubble : Floating {
         return new Rectangle(new Point(x, top ? scr.Top + gap : scr.Bottom - s.Height - gap), s);
     }
 
-    string[] Labels { get { return new[] { Look.Auto ? "自动翻译 开" : "自动翻译 关", "重新框", "设置", "收起" }; } }
-    Rectangle[] Buttons() {
-        var r = new Rectangle[4]; float k = Em * 0.62f, right = Area.Width - Em * 0.4f; var t = Labels;
-        for (int i = 3; i >= 0; i--) { float w = k * (t[i].Length - (i == 0 ? 0.5f : 0)) + k * 1.1f; right -= w; r[i] = Rectangle.Round(new RectangleF(right, Em * 0.12f, w, Em * 1.0f)); right -= k * 0.25f; }
+    string[] Labels { get { return new[] { Look.Auto ? "自动翻译 开" : "自动翻译 关", "重新翻译", "重新框", "设置", "收起" }; } }
+    public Rectangle[] Buttons() {
+        var r = new Rectangle[5]; float k = Em * 0.62f, right = Area.Width - Em * 0.4f; var t = Labels;
+        for (int i = 4; i >= 0; i--) { float w = k * (t[i].Length - (i == 0 ? 0.5f : 0)) + k * 1.1f; right -= w; r[i] = Rectangle.Round(new RectangleF(right, Em * 0.12f, w, Em * 1.0f)); right -= k * 0.25f; }
         return r;
     }
     int ButtonAt(Point p) { var b = Buttons(); for (int i = 0; i < b.Length; i++) if (b[i].Contains(p)) return i; return -1; }
-    public Point UnderMenu { get { var b = Buttons()[2]; return new Point(Area.X + b.X, Area.Y + b.Bottom); } }
+    public Point UnderMenu { get { var b = Buttons()[3]; return new Point(Area.X + b.X, Area.Y + b.Bottom); } }
     protected override int EdgeAt(Point p) {
         int g = Math.Max(7, (int)(Em * 0.35f)), e = 0;
         if (p.X < g) e |= 1; else if (p.X >= Area.Width - g) e |= 2;
@@ -627,7 +638,7 @@ class App : Form {
         ball.Dropped += () => { ball.Area = Floating.Inside(ball.Area, Screen.FromRectangle(ball.Area).Bounds); ball.Render(); set.BallMoved = true; set.BallX = ball.Area.X; set.BallY = ball.Area.Y; set.Save(); };
         bubble.MouseUp += (o, e) => { if (e.Button == MouseButtons.Right) OpenMenu(Cursor.Position); };
         bubble.Dropped += Remember;
-        bubble.Pressed += b => { if (b == 0) SetAuto(!set.Auto); else if (b == 1) Pick(true); else if (b == 2) OpenMenu(bubble.UnderMenu); else Collapse(); };
+        bubble.Pressed += b => { if (b == 0) SetAuto(!set.Auto); else if (b == 1) Redo(); else if (b == 2) Pick(true); else if (b == 3) OpenMenu(bubble.UnderMenu); else Collapse(); };
         tick.Tick += delegate { Watch(); }; desk = new Desk(this, LoadPicture());
         engine.Link = (ok, t) => { try { if (IsHandleCreated) BeginInvoke((Action)(() => { if (!desk.IsDisposed) desk.Linked(ok, t); })); } catch (InvalidOperationException) { } };
     }
@@ -662,7 +673,7 @@ class App : Form {
         foreach (var f in new[] { new { N = "小", V = 0.8f }, new { N = "标准", V = 1f }, new { N = "大", V = 1.25f }, new { N = "特大", V = 1.5f } }) { var v = f.V; size.DropDownItems.Add(new ToolStripMenuItem(f.N, null, delegate { set.Font = v; Restyle(true); }) { Tag = v }); }
         m.Items.AddRange(new ToolStripItem[] { auto, color, alpha, size,
             new ToolStripMenuItem("位置和大小恢复默认", null, delegate { set.Moved = false; Restyle(true); }), new ToolStripMenuItem("更多设置…", null, delegate { OpenDesk(); }), new ToolStripSeparator(),
-            new ToolStripMenuItem("现在翻译一次（F8）", null, delegate { Later(Go); }), new ToolStripMenuItem("重新框对话框（F9）", null, delegate { Later(() => Pick(true)); }),
+            new ToolStripMenuItem("现在翻译一次（F8）", null, delegate { Later(Go); }), new ToolStripMenuItem("重新翻译（译得不对时用）", null, delegate { Later(Redo); }), new ToolStripMenuItem("重新框对话框（F9）", null, delegate { Later(() => Pick(true)); }),
             new ToolStripMenuItem("临时框一次（Shift+F9）", null, delegate { Later(() => Pick(false)); }), new ToolStripMenuItem("收起 / 展开（Shift+F8）", null, delegate { Later(Toggle); }),
             new ToolStripSeparator(), new ToolStripMenuItem("退出", null, delegate { Close(); }) });
         m.Opening += delegate { menuOpen = true; auto.Checked = set.Auto;
@@ -778,8 +789,14 @@ if (bad.Count > 0) tray.ShowBalloonTip(5000, "截图翻译", string.Join("、", 
         shielded = over; Native.DwmFlush(); return true;
     }
 
-    async void Translate(Rectangle r, bool keep, bool auto, Bitmap ready) {
-        Stop(); var mine = job = new CancellationTokenSource(); string before = bubble.Words; bool wasDim = bubble.Dim;
+    Rectangle lastPick; bool lastKeep = true;
+    /// 眼前这句译得不对：重新认字、重新翻，不用旧译文也不带上文
+    public void Redo() {
+        if (picking) return; if (abs.IsEmpty) { Pick(true); return; }
+        Expand(false); Translate(lastKeep ? Box() : lastPick, lastKeep, false, null, true);
+    }
+    async void Translate(Rectangle r, bool keep, bool auto, Bitmap ready, bool again = false) {
+        lastPick = r; lastKeep = keep; Stop(); var mine = job = new CancellationTokenSource(); string before = bubble.Words; bool wasDim = bubble.Dim;
         try {
             r.Intersect(SystemInformation.VirtualScreen);
             if (r.Width < 8 || r.Height < 8) throw new UserError("对话框的位置跑到屏幕外了，请重新框一次。");
@@ -791,7 +808,7 @@ if (bad.Count > 0) tray.ShowBalloonTip(5000, "截图翻译", string.Join("、", 
                 string src = await engine.Read(bmp, mine.Token);
                 if (mine != job) return;
                 if (auto && src == shown) { watcher.Same(); bubble.Dim = false; bubble.Render(); return; }
-                string t = await engine.Translate(src, keep, mine.Token);
+                string t = await engine.Translate(src, keep, mine.Token, again);
                 if (mine != job) return;
                 shown = src; watcher.Real(); Say(t, false); if (Translated != null) Translated(src, t);
             }

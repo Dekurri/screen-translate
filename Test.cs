@@ -86,7 +86,8 @@ static class TestMain {
         foreach (string page in new[] { "\"You're late! I've been waiting\nfor half an hour.\"", "I told myself I didn't care." }) { var w = new Watcher(); int hits = 0; long first = -1, typed = page.Length * 40;
             for (long t = 0; t < 8000; t += 200) using (var b = Scene.Crop(page.Substring(0, (int)Math.Min(page.Length, t / 40)), t, true)) if (w.Feed(b, t)) { hits++; if (first < 0) first = t; }
             Check("英文也等打完才翻，打完" + typed + "ms，触发" + first + "ms，次数" + hits, hits == 1 && first >= typed - 40); }
-        using (var v = new Bubble(new Settings())) using (var o = new Bitmap(1000, 260)) using (var g = Graphics.FromImage(o)) { g.Clear(Color.FromArgb(70, 90, 80)); v.Words = "你来晚了！我都等了半个小时。"; v.Hover = true; v.Fit(new Rectangle(40, 700, 900, 150), new Rectangle(0, 0, 1561, 1200)); using (var d = v.Draw()) g.DrawImage(d, 20, 20); o.Save(Path.Combine(dir, "buttons.png")); }
+        using (var v = new Bubble(new Settings())) using (var o = new Bitmap(1000, 260)) using (var g = Graphics.FromImage(o)) { g.Clear(Color.FromArgb(70, 90, 80)); v.Words = "你来晚了！我都等了半个小时。"; v.Hover = true; v.Fit(new Rectangle(40, 700, 900, 150), new Rectangle(0, 0, 1561, 1200)); using (var d = v.Draw()) g.DrawImage(d, 20, 5);
+            v.Look.Moved = true; v.Look.W = 200; v.Look.H = 90; v.Fit(new Rectangle(40, 700, 900, 150), new Rectangle(0, 0, 1561, 1200)); Check("以前调得很窄，按钮也放得下", v.Buttons()[0].X >= 0); using (var d = v.Draw()) g.DrawImage(d, 20, 140); o.Save(Path.Combine(dir, "buttons.png")); }
         string now = Engine.ReadAsk, old = Path.Combine(dir, "old-ask.txt"); // 有 old-ask.txt 就把旧要求也跑一遍，方便对比
         var sum = new Dictionary<string, int>();
         foreach (string f in Directory.GetFiles(Path.Combine(dir, "test"), "*.png").OrderBy(x => int.Parse(Path.GetFileName(x).Split('-')[0]))) {
@@ -105,10 +106,10 @@ static class TestMain {
     static string Flat(string t) { return Regex.Replace(Plain(t), "[\"“”'’【】]", ""); }
     static void Api(string dir) {
         var fresh = Settings.Load(); var js0 = new System.Web.Script.Serialization.JavaScriptSerializer(); Check("没有设置文件时全是默认，不带地址和 Key", !File.Exists(Settings.Path) && js0.Serialize(fresh) == js0.Serialize(new Settings()) && !fresh.Online && fresh.Url == "" && fresh.GetKey() == "");
-        string path = null, auth = null, body = null, reply = null; int code = 200;
+        string path = null, auth = null, body = null, reply = null; int code = 200, calls = 0; var queue = new Queue<string>();
         var l = new System.Net.HttpListener(); l.Prefixes.Add("http://localhost:18473/v1/"); l.Start();
-        var th = new Thread(() => { try { while (true) { var c = l.GetContext(); path = c.Request.Url.AbsolutePath; auth = c.Request.Headers["Authorization"]; body = new StreamReader(c.Request.InputStream, Encoding.UTF8).ReadToEnd();
-            c.Response.StatusCode = code; var o = Encoding.UTF8.GetBytes(reply ?? "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"<think>x</think>早上好，睡得好吗？\"}}]}"); c.Response.OutputStream.Write(o, 0, o.Length); c.Response.Close(); } } catch (Exception) { } }) { IsBackground = true }; th.Start();
+        var th = new Thread(() => { try { while (true) { var c = l.GetContext(); calls++; path = c.Request.Url.AbsolutePath; auth = c.Request.Headers["Authorization"]; body = new StreamReader(c.Request.InputStream, Encoding.UTF8).ReadToEnd();
+            c.Response.StatusCode = code; var o = Encoding.UTF8.GetBytes(queue.Count > 0 ? "{\"choices\":[{\"message\":{\"content\":\"" + queue.Dequeue() + "\"}}]}" : reply ?? "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"<think>x</think>早上好，睡得好吗？\"}}]}"); c.Response.OutputStream.Write(o, 0, o.Length); c.Response.Close(); } } catch (Exception) { } }) { IsBackground = true }; th.Start();
         var s = new Settings { Online = true, Url = "http://localhost:18473/v1/", Model = "demo" }; s.SetKey("test-key-123");
         Check("Key 加密保存", s.GetKey() == "test-key-123" && !new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(s).Contains("test-key-123"));
         s.Save(); var back = Settings.Load(); Check("设置存得下、读得回", back.Online && back.Url == s.Url && back.GetKey() == "test-key-123"); File.Delete(Settings.Path);
@@ -117,6 +118,17 @@ static class TestMain {
         Check("在线翻译：只发文字不发图", body.Contains("demo") && !body.Contains("images") && !body.Contains("image_url"));
         Check("“不思考”只发给 DeepSeek 官方", !body.Contains("thinking") && Engine.NoThink(new Uri("https://api.deepseek.com/v1/chat/completions")) && !Engine.NoThink(new Uri("https://api.openai.com/v1/chat/completions")) && !Engine.NoThink(new Uri("https://api.deepseek.com.example.com/v1")));
         Check("日文用日文的要求", body.Contains("日文") && !body.Contains("英文")); t = e.Translate("Save and quit", false, CancellationToken.None).Result; Check("英文自动换成英文的要求", body.Contains("英文") && !body.Contains("日文")); t = e.Translate("저장하기", false, CancellationToken.None).Result; Check("韩文自动换成韩文的要求", body.Contains("韩文") && !body.Contains("日文"));
+        // 重新翻译、答非所问
+        const string odd = "我被要求翻译日文，但你发来的是英文。", say = "Where are you going?"; e.Forget();
+        foreach (var x in new[] { odd, "请提供需要翻译的日文文本。", "这段文字不是日文，无法翻译。", "作为译者，我只能翻译日文。" }) Check("看得出是解释：" + x, Engine.Excuse(say, x));
+        foreach (var x in new[] { "你要去哪里？", "我没有办法，只能走了。", "他需要一把伞。", "请把信发送给她。", "我被要求留在这里。" }) Check("正常译文不误伤：" + x, !Engine.Excuse(say, x));
+        Check("原文在说翻译时不误伤", !Engine.Excuse("I can't translate Japanese.", "我无法翻译日文。"));
+        calls = 0; queue.Enqueue("好的。"); t = e.Translate("OK then.", true, CancellationToken.None).Result; queue.Enqueue(odd); queue.Enqueue("你要去哪里？"); t = e.Translate(say, true, CancellationToken.None).Result;
+        Check("答非所问会自动重试，并丢掉上文", t == "你要去哪里？" && calls == 3 && !body.Contains("OK then"));
+        t = e.Translate(say, true, CancellationToken.None).Result; Check("同一句平时用记住的译文", calls == 3 && t == "你要去哪里？");
+        queue.Enqueue("你去哪儿？"); t = e.Translate(say, true, CancellationToken.None, true).Result; Check("点重新翻译会真的再问一次，不带旧译文", calls == 4 && t == "你去哪儿？" && !body.Contains("你要去哪里"));
+        queue.Enqueue(odd); queue.Enqueue(odd); string mm = ""; try { t = e.Translate("Come back here.", true, CancellationToken.None).Result; } catch (AggregateException x) { mm = x.InnerException.Message; } Check("两次都不对就直说：" + mm, mm.Contains("没翻出来") && calls == 6);
+        queue.Enqueue("回来。"); t = e.Translate("Come back now.", true, CancellationToken.None).Result; Check("怪话没有被记住", t == "回来。" && !body.Contains("被要求"));
         code = 401; string m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("Key 不对会说清楚：" + m, m.Contains("Key"));
         s.Url = "http://example.com/v1"; m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("不加密的地址不发：" + m, m.Contains("https"));
         // 设置窗口里的连接状态
@@ -157,7 +169,10 @@ static class TestMain {
             at(24500, () => app.Expand(true));
             at(28000, () => { Check("展开后不用重新框，直接接着翻", last(Scene.Pages[4]) && app.bubble.Visible); count = got.Count; before = app.bubble.Area.Location; game.Left -= 40; game.Top -= 30; });
             at(29500, () => Check("游戏窗口挪了，译文框跟着走", app.bubble.Area.Location == new Point(before.X - 40, before.Y - 30)));
-            at(34000, () => { Check("画面没翻页就不重复翻 " + (got.Count - count), got.Count == count); Application.ExitThread(); });
+            at(34000, () => { Check("画面没翻页就不重复翻 " + (got.Count - count), got.Count == count); count = got.Count; app.bubble.Hover = true; app.bubble.Render(); snap("live3.png");
+                var b = app.bubble.Buttons()[1]; typeof(Bubble).GetMethod("Clicked", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(app.bubble, new object[] { new Point(b.X + b.Width / 2, b.Y + b.Height / 2) }); });
+            at(38000, () => { Check("点“重新翻译”真的重翻了一次 " + (got.Count - count), got.Count == count + 1 && last(Scene.Pages[4]) && !app.bubble.Dim); count = got.Count; game.Turn(Scene.Pages[1]); });
+            at(42000, () => { Check("重翻之后，翻页照样自动翻", got.Count == count + 1 && last(Scene.Pages[1])); Application.ExitThread(); });
             var t1 = new System.Windows.Forms.Timer { Interval = 50 }; t1.Tick += delegate { while (step < plan.Count && clock.ElapsedMilliseconds >= plan[step].Key) plan[step++].Value(); }; t1.Start();
             Application.Run(); t1.Dispose();
         }
