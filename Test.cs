@@ -1,0 +1,119 @@
+// 自测，不进正式程序。offline：只算不上屏；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口
+using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.IO; using System.Linq; using System.Text; using System.Text.RegularExpressions; using System.Threading; using System.Windows.Forms;
+
+static class Scene {
+    public static readonly string[] Pages = { "わずかな灯りに照らされた道の真ん中で、\n大柄の男が、ずぶ濡れで立っていた。", "「……誰だ、お前は」", "男は答えず、ただ静かに\nこちらを見つめている。", "「ここから先は、通さない」", "雨の音だけが、やけに大きく聞こえた。" };
+    public static readonly Rectangle Box = new Rectangle(0, 540, 1280, 170);
+    public static void Paint(Graphics g, string text, long ms, bool lively) {
+        using (var b = new LinearGradientBrush(new Rectangle(0, 0, 1280, 720), Color.FromArgb(40, 48, 44), Color.FromArgb(150, 145, 120), 60f)) g.FillRectangle(b, 0, 0, 1280, 720);
+        for (int i = 0; i < 1280; i += 90) g.FillRectangle(Brushes.DarkSlateGray, i, 0, 22, 720);
+        if (lively) { var r = new Random((int)(ms / 33)); using (var p = new Pen(Color.FromArgb(150, 230, 235, 240), 1.4f)) for (int i = 0; i < 160; i++) { int x = r.Next(1300), y = r.Next(720); g.DrawLine(p, x, y, x - 12, y + 80); } }
+        using (var b = new SolidBrush(Color.FromArgb(185, 88, 50, 58))) g.FillRectangle(b, Box);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        if (lively) { var st = g.Save(); g.TranslateTransform(1215, 670); g.RotateTransform(ms / 12f % 360); for (int i = 0; i < 5; i++) { g.RotateTransform(72); g.FillEllipse(Brushes.White, 3, -8, 20, 16); g.FillEllipse(Brushes.HotPink, 3, -3, 8, 6); } g.Restore(st); }
+        using (var path = new GraphicsPath()) using (var f = new FontFamily("Yu Gothic")) {
+            if (text.Length > 0) path.AddString(text, f, 1, 34, new PointF(95, 562), StringFormat.GenericTypographic);
+            using (var p = new Pen(Color.FromArgb(50, 25, 20), 5) { LineJoin = LineJoin.Round }) g.DrawPath(p, path);
+            using (var b = new SolidBrush(Color.FromArgb(243, 222, 120))) g.FillPath(b, path);
+        }
+    }
+    public static Bitmap Crop(string text, long ms, bool lively) {
+        using (var all = new Bitmap(1280, 720, PixelFormat.Format24bppRgb)) { using (var g = Graphics.FromImage(all)) Paint(g, text, ms, lively); return all.Clone(Box, PixelFormat.Format24bppRgb); }
+    }
+}
+class FakeGame : Form {
+    public string Page = ""; public long From; readonly System.Diagnostics.Stopwatch w = System.Diagnostics.Stopwatch.StartNew(); readonly System.Windows.Forms.Timer t = new System.Windows.Forms.Timer { Interval = 33 };
+    public FakeGame() { Text = "截图翻译 自测（马上会自己关掉）"; FormBorderStyle = FormBorderStyle.None; AutoScaleMode = AutoScaleMode.None; StartPosition = FormStartPosition.Manual; ClientSize = new Size(1280, 720); DoubleBuffered = true; TopMost = true; t.Tick += delegate { Invalidate(); }; t.Start(); }
+    public void Turn(string p) { Page = p; From = w.ElapsedMilliseconds; }
+    protected override void OnPaint(PaintEventArgs e) { long n = w.ElapsedMilliseconds; Scene.Paint(e.Graphics, Page.Substring(0, (int)Math.Min(Page.Length, (n - From) / 40)), n, true); }
+}
+class Probe : Bubble {
+    public Probe(Settings s) : base(s) { }
+    public void Drag(int side, int dx, int dy) { pressed = true; pressAt = Point.Empty; pressArea = Area; edge = side; DragTo(new Point(dx, dy)); pressed = dragging = false; }
+}
+static class TestMain {
+    static readonly StringBuilder log = new StringBuilder(); static int bad;
+    static void Check(string n, bool ok) { log.AppendLine((ok ? "通过 " : "失败 ") + n); if (!ok) bad++; }
+    static string Plain(string t) { return Regex.Replace(t.Normalize(NormalizationForm.FormKC), @"[\s「」]", ""); }
+    [STAThread] static int Main(string[] a) {
+        Program.Prepare(); string dir = Application.StartupPath;
+        try { if (a[0] == "live") Live(dir); else if (a[0] == "api") Api(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
+        File.WriteAllText(Path.Combine(dir, a[0] + ".txt"), log.ToString(), new UTF8Encoding(false)); return bad;
+    }
+    static void Offline(string dir) {
+        foreach (bool lively in new[] { false, true }) {
+            var w = new Watcher(); long ms = 0; string tag = lively ? "（下雨+转花）" : "（静止背景）";
+            for (int p = 0; p < Scene.Pages.Length; p++) {
+                string s = Scene.Pages[p]; int hits = 0; long first = -1, typed = s.Length * 40, stay = p == Scene.Pages.Length - 1 ? 25000 : 5000;
+                for (long t = 0; t < stay; t += 200, ms += 200) using (var b = Scene.Crop(s.Substring(0, (int)Math.Min(s.Length, t / 40)), ms, lively)) if (w.Feed(b, ms)) { hits++; if (first < 0) first = t; }
+                Check("第" + (p + 1) + "页只翻一次、等字打完" + tag + " 次数" + hits + "，打完用" + typed + "ms，触发" + first + "ms", hits == 1 && first >= typed - 40 && first <= typed + 1500);
+            }
+        }
+        var scr = new Rectangle(0, 0, 2560, 1440); var box = new Rectangle(100, 1000, 2300, 300);
+        var set = new Settings();
+        using (var v = new Probe(set)) {
+            v.Words = "在仅有微弱灯火照亮的道路中央，一个身材魁梧的男人正浑身湿透地站着。"; v.Fit(box, scr); var h = v.Handle;
+            Check("默认位置不挡原文 " + v.Area, !v.Area.IntersectsWith(box) && scr.Contains(v.Area));
+            var r = v.Area; v.Drag(0, 50, -80); Check("能拖动", v.Area == new Rectangle(r.X + 50, r.Y - 80, r.Width, r.Height));
+            r = v.Area; v.Drag(10, -200, 60); Check("能拉右下角改大小", v.Area == new Rectangle(r.X, r.Y, r.Width - 200, r.Height + 60));
+            v.Drag(10, -9999, -9999); Check("不会缩没了 " + v.Area.Size, v.Area.Width > 200 && v.Area.Height > 60);
+            set.Moved = true; set.Dx = 30; set.Dy = -300; set.W = 900; set.H = 130; v.Fit(box, scr); Check("记住调过的位置大小", v.Area == new Rectangle(130, 700, 900, 130));
+            v.Fit(new Rectangle(300, 1000, 2000, 300), scr); Check("跟着对话框走", v.Area.X == 330);
+            string shortText = v.Words; v.Words = string.Concat(Enumerable.Repeat(shortText, 5)); v.Fit(box, scr); Check("字太多会临时变高 " + v.Area.Size, v.Area.Height > 130); v.Words = shortText;
+        }
+        // 外观图
+        int n = 0; string shot = Path.Combine(dir, "real.png");
+        using (var bg = new Bitmap(shot)) foreach (var look in new[] { new { B = 0x1C1E26, A = 92, H = false, F = 1f }, new { B = 0x4A1624, A = 75, H = true, F = 1f }, new { B = 0xF6ECD2, A = 92, H = true, F = 1.25f }, new { B = 0x1C1E26, A = 0, H = false, F = 1f } }) {
+            var s = new Settings { Back = look.B, Alpha = look.A, Font = look.F };
+            using (var v = new Bubble(s)) using (var o = new Bitmap(bg.Width, bg.Height)) using (var g = Graphics.FromImage(o)) {
+                v.Words = "在仅有微弱灯火照亮的道路中央，一个身材魁梧的男人正浑身湿透地站着。"; v.Hover = look.H; v.Fit(new Rectangle(60, 545, 1300, 150), new Rectangle(0, 0, 1561, 1200)); 
+                g.DrawImage(bg, 0, 0, bg.Width, bg.Height); using (var d = v.Draw()) g.DrawImage(d, v.Area.X, 200); o.Save(Path.Combine(dir, "look" + n++ + ".png")); }
+        }
+        // 真游戏那句
+        var eng = new Engine(new Settings());
+        using (var bg = new Bitmap(shot)) using (var c = bg.Clone(new Rectangle(0, 548, 1430, 158), PixelFormat.Format24bppRgb)) {
+            var t0 = System.Diagnostics.Stopwatch.StartNew(); string s = eng.Read(c, CancellationToken.None).Result, t = eng.Translate(s, true, CancellationToken.None).Result;
+            Check("真游戏截图认字 " + t0.ElapsedMilliseconds + "ms " + s.Replace("\n", "/") + " -> " + t, Plain(s) == Plain(Scene.Pages[0]));
+        }
+    }
+    static void Api(string dir) {
+        string path = null, auth = null, body = null; int code = 200;
+        var l = new System.Net.HttpListener(); l.Prefixes.Add("http://localhost:18473/v1/"); l.Start();
+        var th = new Thread(() => { try { while (true) { var c = l.GetContext(); path = c.Request.Url.AbsolutePath; auth = c.Request.Headers["Authorization"]; body = new StreamReader(c.Request.InputStream, Encoding.UTF8).ReadToEnd();
+            c.Response.StatusCode = code; var o = Encoding.UTF8.GetBytes("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"<think>x</think>早上好，睡得好吗？\"}}]}"); c.Response.OutputStream.Write(o, 0, o.Length); c.Response.Close(); } } catch (Exception) { } }) { IsBackground = true }; th.Start();
+        var s = new Settings { Online = true, Url = "http://localhost:18473/v1/", Model = "demo" }; s.SetKey("test-key-123");
+        Check("Key 加密保存", s.GetKey() == "test-key-123" && !new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(s).Contains("test-key-123"));
+        s.Save(); var back = Settings.Load(); Check("设置存得下、读得回", back.Online && back.Url == s.Url && back.GetKey() == "test-key-123"); File.Delete(Settings.Path);
+        var e = new Engine(s); string t = e.Translate("おはよう、よく眠れた？", false, CancellationToken.None).Result;
+        Check("在线翻译：地址、Key、回答都对", t == "早上好，睡得好吗？" && path == "/v1/chat/completions" && auth == "Bearer test-key-123");
+        Check("在线翻译：只发文字不发图", body.Contains("demo") && !body.Contains("images") && !body.Contains("image_url"));
+        code = 401; string m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("Key 不对会说清楚：" + m, m.Contains("Key"));
+        s.Url = "http://example.com/v1"; m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("不加密的地址不发：" + m, m.Contains("https"));
+        l.Stop();
+        using (var app = new App(new Settings())) { var d = app.desk; d.Tell("本机 Qwen 已就绪"); d.StartPosition = FormStartPosition.Manual; d.Location = new Point(-4000, -4000); d.Show(); Application.DoEvents();
+            using (var o = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(o, new Rectangle(Point.Empty, d.Size)); o.Save(Path.Combine(dir, "desk.png")); } Check("设置窗口能打开 " + d.Size, true);
+            using (var o = new Bitmap(420, 120)) using (var g = Graphics.FromImage(o)) { g.Clear(Color.FromArgb(70, 90, 80)); int x = 10; foreach (int n in new[] { 16, 20, 24, 32, 48 }) using (var ic = App.SmallIcon(n)) { Check("图标尺寸 " + n, ic.Width == n); g.DrawIcon(ic, x, 10); x += n + 12; } app.ball.Area = new Rectangle(0, 0, 65, 65); using (var bb = app.ball.Draw()) g.DrawImage(bb, 260, 10); o.Save(Path.Combine(dir, "icons.png")); } }
+    }
+    static void Live(string dir) {
+        var scr = Screen.PrimaryScreen.Bounds; var clock = System.Diagnostics.Stopwatch.StartNew(); var got = new List<string>();
+        using (var game = new FakeGame()) using (var app = new App(new Settings())) {
+            game.Location = new Point(scr.X + Math.Max(0, (scr.Width - 1280) / 2), scr.Y + Math.Max(0, (scr.Height - 720) / 2)); game.Show(); game.Turn(Scene.Pages[0]);
+            app.AnyFront = true; app.Translated = (s, t) => { got.Add(Plain(s)); log.AppendLine(clock.ElapsedMilliseconds + "ms " + s.Replace("\n", "/") + " -> " + t.Replace("\n", "/")); };
+            Func<string, bool> last = p => got.Count > 0 && got[got.Count - 1] == Plain(p);
+            Action<string> snap = f => { using (var b = Shot.Take(game.Bounds)) b.Save(Path.Combine(dir, f)); };
+            int count = 0; Point before = Point.Empty; int step = 0;
+            var plan = new List<KeyValuePair<int, Action>>(); Action<int, Action> at = (ms, act) => plan.Add(new KeyValuePair<int, Action>(ms, act));
+            at(2500, () => { app.Start(false); app.Aim(new Rectangle(game.Left, game.Top + 545, 1280, 160), game.Handle); app.Expand(true); });
+            at(8500, () => { Check("第一页翻出来了", last(Scene.Pages[0])); snap("live1.png"); game.Turn(Scene.Pages[1]); });
+            at(13000, () => { Check("翻页自动翻译（没按键）", last(Scene.Pages[1])); app.bubble.Hover = true; app.set.Moved = true; app.set.Dx = 60; app.set.Dy = 10; app.set.W = 700; app.set.H = 120; game.Turn(Scene.Pages[2]); });
+            at(18000, () => { Check("译文框压在原文上也认得对", last(Scene.Pages[2]) && app.bubble.Area.IntersectsWith(new Rectangle(game.Left, game.Top + 545, 1280, 160))); snap("live2.png"); app.set.Moved = false; app.Collapse(); count = got.Count; game.Turn(Scene.Pages[3]); });
+            at(22000, () => { Check("收起后不翻译，只剩小圆球", got.Count == count && !app.bubble.Visible && app.ball.Visible); game.Turn(Scene.Pages[4]); });
+            at(24500, () => app.Expand(true));
+            at(28000, () => { Check("展开后不用重新框，直接接着翻", last(Scene.Pages[4]) && app.bubble.Visible); count = got.Count; before = app.bubble.Area.Location; game.Left -= 40; game.Top -= 30; });
+            at(29500, () => Check("游戏窗口挪了，译文框跟着走", app.bubble.Area.Location == new Point(before.X - 40, before.Y - 30)));
+            at(34000, () => { Check("画面没翻页就不重复翻 " + (got.Count - count), got.Count == count); Application.ExitThread(); });
+            var t1 = new System.Windows.Forms.Timer { Interval = 50 }; t1.Tick += delegate { while (step < plan.Count && clock.ElapsedMilliseconds >= plan[step].Key) plan[step++].Value(); }; t1.Start();
+            Application.Run(); t1.Dispose();
+        }
+    }
+}

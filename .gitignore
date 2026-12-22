@@ -1,0 +1,4 @@
+*.exe
+settings.json
+test/real.png
+art/source.webp

@@ -1,0 +1,767 @@
+// 截图翻译：框一次对话框，翻页就自动出中文。只连本机的 Ollama；截图只在内存里，不存盘。
+// 用 Windows 自带的 csc 编译，所以只能用 C# 5 的写法。
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+static class Native {
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
+    [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
+    [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+
+    [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint a);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint f);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    public static IntPtr RootAt(Point p) { var h = WindowFromPoint(p); return h == IntPtr.Zero ? h : GetAncestor(h, 2); }
+    public static string Title(IntPtr h) { var s = new StringBuilder(300); GetWindowText(h, s, 300); return s.ToString(); }
+
+    public static Rectangle ClientArea(IntPtr h) {
+        RECT r; Point p = Point.Empty;
+        if (h == IntPtr.Zero || !IsWindow(h) || IsIconic(h) || !GetClientRect(h, out r)) return Rectangle.Empty;
+        ClientToScreen(h, ref p);
+        return new Rectangle(p.X, p.Y, r.R, r.B);
+    }
+}
+
+class UserError : Exception { public UserError(string m) : base(m) { } }
+class NoText : UserError { public NoText(string m) : base(m) { } }
+
+/// 认字 + 翻译
+class Engine {
+    const string Model = "qwen3.5:4b";
+    const string ReadAsk = "これは日本語ゲームの画面です。一番上の行から最後の行まで、話者の名前やかぎ括弧「」も含めて、画像の中の日本語をそのまま正確に書き写してください。漢字の横や上にある小さなふりがなは書かないでください。文章だけを出力してください。画像に文字が一つもない場合だけ、NONE と出力してください。";
+    const string Role = "你是日文视觉小说的译者。把用户发来的日文翻译成自然、口语化的简体中文，保留人物的语气。前面的对话是上文，只用来理解人物和情节。只输出这一段的译文，不要解释，不要保留日文假名。";
+    static readonly Regex Kana = new Regex("[\u3041-\u3096\u30a1-\u30fa]");
+    readonly HttpClient http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(120) };
+    readonly HttpClient far = new HttpClient { Timeout = TimeSpan.FromSeconds(60) }; readonly Settings set;
+    public Engine(Settings s) { set = s; }
+    readonly List<string[]> history = new List<string[]>();
+
+    static Dictionary<string, object> Msg(string role, string text) {
+        return new Dictionary<string, object> { { "role", role }, { "content", text } };
+    }
+
+    async Task<string> Chat(List<object> messages, CancellationToken stop) {
+        var js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        string body = js.Serialize(new Dictionary<string, object> {
+            { "model", Model }, { "stream", false }, { "think", false }, { "keep_alive", "30m" }, { "messages", messages },
+            { "options", new Dictionary<string, object> { { "temperature", 0 }, { "num_predict", 600 } } } });
+        HttpResponseMessage res; string text;
+        try {
+            res = await http.PostAsync("http://127.0.0.1:11434/api/chat", new StringContent(body, Encoding.UTF8, "application/json"), stop).ConfigureAwait(false);
+            text = await res.Content.ReadAsStringAsync().ConfigureAwait(false);
+        } catch (HttpRequestException) { throw new UserError("没连上 Qwen。请先打开 Ollama，再按一次 F8。"); }
+        catch (TaskCanceledException) {
+            if (stop.IsCancellationRequested) throw;
+            throw new UserError("Qwen 太久没回应。显存可能被游戏占满了，稍后再试。");
+        }
+        if ((int)res.StatusCode == 404) throw new UserError("Ollama 里没找到 " + Model + "。");
+        if (!res.IsSuccessStatusCode) throw new UserError("Qwen 出错了（" + (int)res.StatusCode + "），请再按一次 F8。");
+        var root = js.Deserialize<Dictionary<string, object>>(text);
+        if (!root.ContainsKey("message")) return "";
+        return (((Dictionary<string, object>)root["message"])["content"] as string ?? "").Trim();
+    }
+
+    /// 在线翻译：OpenAI 兼容接口。只发文字
+    async Task<string> Remote(List<object> messages, CancellationToken stop) {
+        string url = set.Url.TrimEnd('/'), key = set.GetKey(); Uri to;
+        if (url.Length == 0 || set.Model.Length == 0) throw new UserError("在线翻译还没填好接口地址和模型名。");
+        if (!url.EndsWith("/chat/completions")) url += "/chat/completions";
+        if (!Uri.TryCreate(url, UriKind.Absolute, out to) || !(to.Scheme == "https" || to.Scheme == "http" && to.IsLoopback)) throw new UserError("接口地址要以 https:// 开头。");
+        var js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }; string text; int code;
+        var req = new HttpRequestMessage(HttpMethod.Post, to) { Content = new StringContent(js.Serialize(new Dictionary<string, object> { { "model", set.Model }, { "messages", messages }, { "stream", false } }), Encoding.UTF8, "application/json") };
+        if (key.Length > 0) req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + key);
+        try { using (var res = await far.SendAsync(req, stop).ConfigureAwait(false)) { code = (int)res.StatusCode; text = await res.Content.ReadAsStringAsync().ConfigureAwait(false); } }
+        catch (HttpRequestException) { throw new UserError("连不上在线接口，检查一下网络和接口地址。"); }
+        catch (TaskCanceledException) { if (stop.IsCancellationRequested) throw; throw new UserError("在线接口太久没回应。"); }
+        if (code == 401 || code == 403) throw new UserError("在线接口不认这个 Key（" + code + "）。");
+        if (code == 404) throw new UserError("在线接口说找不到，检查接口地址和模型名（404）。");
+        if (code == 429) throw new UserError("在线接口说请求太多或额度不够（429）。");
+        if (code < 200 || code > 299) throw new UserError("在线接口出错了（" + code + "）。");
+        try {
+            var c = (Dictionary<string, object>)((ArrayList)js.Deserialize<Dictionary<string, object>>(text)["choices"])[0];
+            return Regex.Replace(((Dictionary<string, object>)c["message"])["content"] as string ?? "", "<think>.*?</think>", "", RegexOptions.Singleline).Trim();
+        } catch (Exception) { throw new UserError("在线接口的回答看不懂，可能不是 OpenAI 兼容接口。"); }
+    }
+    Task<string> Ask(List<object> m, CancellationToken stop) { return set.Online ? Remote(m, stop) : Chat(m, stop); }
+
+    /// 提前把模型装进显存，第一句就不用等
+    public Task Warm() { return Chat(new List<object>(), CancellationToken.None); }
+
+    public async Task<string> Read(Bitmap bmp, CancellationToken stop) {
+        var m = Msg("user", ReadAsk);
+        using (var ms = new MemoryStream()) { bmp.Save(ms, ImageFormat.Png); m["images"] = new[] { Convert.ToBase64String(ms.ToArray()) }; }
+        string s = await Chat(new List<object> { m }, stop).ConfigureAwait(false);
+        if (s.Length == 0 || s.Trim('「', '」', '。', '.', ' ') == "NONE") throw new NoText("这块画面里没认出文字。按 F9 可以重新框。");
+        return s;
+    }
+
+    public async Task<string> Translate(string src, bool remember, CancellationToken stop) {
+        string[][] past;
+        lock (history) past = history.ToArray();
+        if (past.Length > 0 && past[past.Length - 1][0] == src) return past[past.Length - 1][1];
+        var msgs = new List<object> { Msg("system", Role) };
+        msgs.Add(Msg("user", "【花子】\n「えっ、本当に？　やったあ！」")); msgs.Add(Msg("assistant", "【花子】\n“诶，真的吗？太好了！”"));
+        foreach (var p in past) { msgs.Add(Msg("user", p[0])); msgs.Add(Msg("assistant", p[1])); }
+        msgs.Add(Msg("user", src));
+        string t = await Ask(msgs, stop).ConfigureAwait(false);
+        if (Kana.Matches(t).Count > 2) // 偶尔会把日文原样吐回来：去掉上文，说得更直接，再试一次
+            t = await Ask(new List<object> { Msg("system", Role), Msg("user", "把下面的日文翻译成简体中文，只输出中文：\n" + src) }, stop).ConfigureAwait(false);
+        bool open = false; t = Regex.Replace(t, "[\"“”]", m => (open = !open) ? "“" : "”"); // 模型偶尔把引号配错
+        if (t.Length == 0) throw new UserError("没拿到译文，请再按一次 F8。");
+        if (remember && Kana.Matches(t).Count <= 2) lock (history) {
+            if (history.Count > 0 && src.StartsWith(history[history.Count - 1][0])) history.RemoveAt(history.Count - 1); // 上次只截到半句，换成整句
+            history.Add(new[] { src, t }); if (history.Count > 3) history.RemoveAt(0); }
+        return t;
+    }
+
+    public void Forget() { lock (history) history.Clear(); }
+}
+
+static class Shot {
+    public static Bitmap Take(Rectangle r) {
+        var b = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(b)) g.CopyFromScreen(r.Location, Point.Empty, r.Size);
+        return b;
+    }
+    /// 整块同一个颜色：多半是游戏全屏独占，截不到
+    public static bool Blank(Bitmap b) {
+        Color c = b.GetPixel(0, 0);
+        for (int y = 0; y < b.Height; y += Math.Max(1, b.Height / 60))
+            for (int x = 0; x < b.Width; x += Math.Max(1, b.Width / 200)) {
+                Color d = b.GetPixel(x, y);
+                if (Math.Abs(c.R - d.R) + Math.Abs(c.G - d.G) + Math.Abs(c.B - d.B) > 12) return false;
+            }
+        return true;
+    }
+    public static Bitmap Fit(Bitmap b) {
+        double k = Math.Min(1.0, 1600.0 / Math.Max(b.Width, b.Height));
+        if (k == 1.0) return b;
+        var s = new Bitmap((int)(b.Width * k), (int)(b.Height * k), PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(s)) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(b, 0, 0, s.Width, s.Height); }
+        b.Dispose();
+        return s;
+    }
+}
+
+/// 盯着对话框，字变了而且打完了才说“该翻了”。只看笔画这种强反差的边缘，雨、花瓣这类背景动画不算
+class Watcher {
+    const int Cell = 8;
+    int[] prev, last; float[] busy; int cw, ch, calm; long dirty = -1; float floor = 0.05f;
+    public void Reset() { prev = last = null; busy = null; calm = 0; dirty = -1; floor = 0.05f; }
+
+    /// 每个小格里有多少笔画边缘
+    int[] Cells(Bitmap b) {
+        int step = b.Width > 700 ? 2 : 1, w = b.Width / step, h = b.Height / step;
+        var data = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+        var raw = new byte[data.Stride * b.Height]; int stride = data.Stride;
+        Marshal.Copy(data.Scan0, raw, 0, raw.Length); b.UnlockBits(data);
+        var lum = new int[w * h];
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { int i = y * step * stride + x * step * 3; lum[y * w + x] = (raw[i] * 29 + raw[i + 1] * 150 + raw[i + 2] * 77) >> 8; }
+        var grad = new int[w * h]; var hist = new int[256];
+        for (int y = 0; y + 1 < h; y++) for (int x = 0; x + 1 < w; x++) {
+            int c = lum[y * w + x], g = Math.Max(Math.Abs(c - lum[y * w + x + 1]), Math.Abs(c - lum[(y + 1) * w + x]));
+            grad[y * w + x] = g; hist[g]++; }
+        int top = 255, seen = 0, want = Math.Max(1, w * h / 200);
+        while (top > 0 && (seen += hist[top]) < want) top--;
+        int limit = Math.Max(45, top / 2), nw = w / Cell + 1, nh = h / Cell + 1;
+        if (nw != cw || nh != ch) { Reset(); cw = nw; ch = nh; }
+        var cells = new int[cw * ch];
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) if (grad[y * w + x] > limit) cells[(y / Cell) * cw + x / Cell]++;
+        return cells;
+    }
+    static bool Differs(int a, int b) { return Math.Abs(a - b) > Math.Max(3, Math.Max(a, b) * 0.4); }
+    /// 这一格或紧挨着的格子一直在动
+    bool Moving(int i) {
+        if (busy == null) return false;
+        int cx = i % cw, cy = i / cw;
+        for (int y = Math.Max(0, cy - 1); y <= Math.Min(ch - 1, cy + 1); y++) for (int x = Math.Max(0, cx - 1); x <= Math.Min(cw - 1, cx + 1); x++) if (busy[y * cw + x] > 0.3f) return true;
+        return false;
+    }
+    void Compare(int[] a, int[] b, out int changed, out float ratio) {
+        changed = 0; int used = 0;
+        for (int i = 0; i < a.Length; i++) {
+            if (Moving(i)) continue; // 一直在动的格子不算
+            if (a[i] > 3 || b[i] > 3) used++;
+            if (Differs(a[i], b[i])) changed++;
+        }
+        ratio = used == 0 ? 0 : changed / (float)used;
+    }
+    /// 每 0.2 秒喂一张；返回 true 表示该翻译这一张了
+    public bool Feed(Bitmap b, long ms) {
+        var cur = Cells(b); int n; float r;
+        if (busy == null) busy = new float[cur.Length];
+        if (prev == null) { prev = cur; return false; }
+        for (int i = 0; i < cur.Length; i++) busy[i] = busy[i] * 0.9f + (Differs(prev[i], cur[i]) ? 0.1f : 0);
+        Compare(prev, cur, out n, out r); prev = cur;
+        calm = n <= 1 || r < 0.02f ? calm + 1 : 0;
+        if (cur.Count(c => c > 3) < 3) { dirty = -1; return false; } // 没有字
+        if (last != null) { Compare(last, cur, out n, out r); if (n < 2 || r <= floor) { dirty = -1; return false; } }
+        if (dirty < 0) dirty = ms;
+        if (calm < 2 && ms - dirty < 6000) return false; // 字还在一个个往外蹦
+        last = cur; dirty = -1; return true;
+    }
+    public void Mark(Bitmap b) { var c = Cells(b); last = c; dirty = -1; }
+    /// 读出来还是同一句：说明刚才是背景在动，下次迟钝一点
+    public void Same() { floor = Math.Min(0.4f, floor + 0.05f); }
+    public void Real() { floor = Math.Max(0.05f, floor * 0.9f); }
+}
+
+/// 存在程序旁边的 settings.json：外观、位置、上次框的地方。不存截图和译文
+class Settings {
+    public int Back = 0x1C1E26; public int Alpha = 92; public float Font = 1f; public bool Auto = true;
+    public bool Moved, BallMoved; public int Dx, Dy, W, H, BallX, BallY;
+    public bool Online; public string Url = "", Model = "", Lock = ""; // 在线翻译（可选）；Lock 是用 Windows 账号加密过的 Key
+    public void SetKey(string t) { if (t == GetKey()) return; Lock = t.Length == 0 ? "" : Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(t), null, DataProtectionScope.CurrentUser)); }
+    public string GetKey() { try { return Lock.Length == 0 ? "" : Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(Lock), null, DataProtectionScope.CurrentUser)); } catch (Exception) { return ""; } }
+    public string Game = ""; public float X, Y, Wide, High;
+    public static string Path { get { return System.IO.Path.Combine(Application.StartupPath, "settings.json"); } }
+    public static Settings Load() {
+        try { return new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(Path, Encoding.UTF8)) ?? new Settings(); } catch (Exception) { return new Settings(); }
+    }
+    public void Save() { try { File.WriteAllText(Path, new JavaScriptSerializer().Serialize(this), new UTF8Encoding(false)); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+}
+
+/// 悬浮窗的底子：背景可以半透明而字不变淡；不抢游戏焦点；能拖
+abstract class Floating : Form {
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] struct Blend { public byte Op, Flags, Alpha, Format; }
+    [DllImport("user32.dll", SetLastError = true)] static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref Point at, ref Size size, IntPtr src, ref Point from, int key, ref Blend b, int flags);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint f);
+
+    public Rectangle Area { get; set; } // 现在的位置和大小
+    public event Action Dropped; // 拖完了
+    protected bool pressed, dragging; protected Point pressAt; protected Rectangle pressArea; protected int edge; // edge: 1左 2右 4上 8下，0 是移动
+    public bool Dragging { get { return pressed; } }
+
+    protected Floating() {
+        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams { get { var p = base.CreateParams; p.ExStyle |= 0x08000000 | 0x80000 | 0x80 | 0x8; return p; } }
+    protected override void WndProc(ref Message m) { if (m.Msg == 0x21) { m.Result = new IntPtr(3); return; } base.WndProc(ref m); } // 点它也不激活
+
+    public abstract Bitmap Draw();
+    public void Render() {
+        if (!IsHandleCreated || Area.Width < 1 || Area.Height < 1) return;
+        IntPtr screen = GetDC(IntPtr.Zero), dc = CreateCompatibleDC(screen), bmp = IntPtr.Zero, old = IntPtr.Zero;
+        try {
+            using (var b = Draw()) bmp = b.GetHbitmap(Color.FromArgb(0));
+            old = SelectObject(dc, bmp);
+            Point at = Area.Location, from = Point.Empty; Size size = Area.Size; var blend = new Blend { Alpha = 255, Format = 1 };
+            UpdateLayeredWindow(Handle, IntPtr.Zero, ref at, ref size, dc, ref from, 0, ref blend, 2);
+        } finally { if (old != IntPtr.Zero) SelectObject(dc, old); if (bmp != IntPtr.Zero) DeleteObject(bmp); DeleteDC(dc); ReleaseDC(IntPtr.Zero, screen); }
+    }
+    public void Open() { if (!Visible) { Bounds = Area; Show(); } Render(); OnTop(); }
+    public void OnTop() { if (Visible) SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x13); }
+
+    protected virtual int EdgeAt(Point p) { return 0; }
+    protected virtual Size Least { get { return new Size(20, 20); } }
+    protected virtual void Clicked(Point p) { }
+    protected override void OnMouseDown(MouseEventArgs e) {
+        if (e.Button != MouseButtons.Left) return;
+        pressed = true; dragging = false; pressAt = Cursor.Position; pressArea = Area; edge = EdgeAt(e.Location); Capture = true;
+    }
+    protected override void OnMouseMove(MouseEventArgs e) { if (pressed) DragTo(Cursor.Position); }
+    protected void DragTo(Point now) {
+        int dx = now.X - pressAt.X, dy = now.Y - pressAt.Y;
+        if (!dragging && Math.Abs(dx) + Math.Abs(dy) < 6) return;
+        dragging = true; Area = Stretch(pressArea, edge, dx, dy, Least); Render();
+    }
+    public static Rectangle Stretch(Rectangle r, int edge, int dx, int dy, Size least) {
+        if (edge == 0) return new Rectangle(r.X + dx, r.Y + dy, r.Width, r.Height);
+        int l = r.Left, t = r.Top, rr = r.Right, b = r.Bottom;
+        if ((edge & 1) != 0) l = Math.Min(l + dx, rr - least.Width);
+        if ((edge & 2) != 0) rr = Math.Max(rr + dx, l + least.Width);
+        if ((edge & 4) != 0) t = Math.Min(t + dy, b - least.Height);
+        if ((edge & 8) != 0) b = Math.Max(b + dy, t + least.Height);
+        return Rectangle.FromLTRB(l, t, rr, b);
+    }
+    protected override void OnMouseUp(MouseEventArgs e) {
+        if (!pressed || e.Button != MouseButtons.Left) return;
+        pressed = false; Capture = false;
+        if (dragging) { dragging = false; if (Dropped != null) Dropped(); } else Clicked(e.Location);
+    }
+    /// 至少留在屏幕里
+    public static Rectangle Inside(Rectangle r, Rectangle scr) {
+        r.Width = Math.Min(r.Width, scr.Width); r.Height = Math.Min(r.Height, scr.Height);
+        r.X = Math.Max(scr.Left, Math.Min(r.X, scr.Right - r.Width)); r.Y = Math.Max(scr.Top, Math.Min(r.Y, scr.Bottom - r.Height));
+        return r;
+    }
+    public static GraphicsPath Round(RectangleF r, float d) {
+        var p = new GraphicsPath();
+        p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure(); return p;
+    }
+}
+
+/// 收起后的小圆球
+class Ball : Floating {
+    readonly Bitmap face; public event Action Tapped;
+    public Ball(Bitmap icon) { face = icon; Cursor = Cursors.Hand; }
+    protected override void Clicked(Point p) { if (Tapped != null) Tapped(); }
+    public override Bitmap Draw() {
+        var b = new Bitmap(Area.Width, Area.Height, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(b)) {
+            g.SmoothingMode = SmoothingMode.AntiAlias; g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality; if (face != null) g.DrawImage(face, 1, 1, b.Width - 2, b.Height - 2);
+            using (var p = new Pen(Color.FromArgb(230, 255, 255, 255), 2f)) g.DrawEllipse(p, 1.5f, 1.5f, b.Width - 3, b.Height - 3);
+        }
+        return b;
+    }
+}
+
+/// 译文框：拖着走、拉边改大小，鼠标移上来才出现按钮
+class Bubble : Floating {
+    public readonly Settings Look; public float Em = 24; // 1 倍字号对应的像素
+    public string Words = ""; public bool Dim; bool hover; int hot = -1;
+    public event Action<int> Pressed; // 0 自动 1 重框 2 样式 3 收起
+    readonly System.Windows.Forms.Timer leave = new System.Windows.Forms.Timer { Interval = 250 };
+    static readonly StringFormat Format = MakeFormat();
+    static StringFormat MakeFormat() { var f = new StringFormat(StringFormat.GenericTypographic); f.FormatFlags &= ~(StringFormatFlags.LineLimit | StringFormatFlags.NoClip); f.Trimming = StringTrimming.None; return f; }
+
+    public Bubble(Settings s) {
+        Look = s;
+        leave.Tick += delegate { if (!pressed && !Area.Contains(Cursor.Position)) { leave.Stop(); hover = false; hot = -1; Render(); } };
+    }
+    public bool Hover { get { return hover; } set { hover = value; } }
+    int Pad { get { return (int)(Em * 0.8f); } }
+    int Strip { get { return (int)(Em * 1.15f); } } // 顶上一条留给按钮，平时空着
+    protected override Size Least { get { return new Size((int)(Em * 13), (int)(Em * 3.4f)); } }
+
+    Font MakeFont(float k) { return new Font("Microsoft YaHei UI", Em * k, GraphicsUnit.Pixel); }
+    static readonly Bitmap Scratch = new Bitmap(1, 1);
+    float Tall(float k, int width) {
+        using (var g = Graphics.FromImage(Scratch)) using (var f = MakeFont(k)) { g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias; return g.MeasureString(Words + "\u200b", f, Math.Max(20, width - Pad * 2), Format).Height + 2; }
+    }
+    /// 按原文框的位置和用户调过的位置，算出这次该多大、在哪
+    public void Fit(Rectangle box, Rectangle scr) {
+        Em = Math.Max(16f, scr.Height / 46f);
+        if (pressed) return;
+        if (Look.Moved) {
+            var r = new Rectangle(box.X + Look.Dx, box.Y + Look.Dy, Look.W, Look.H);
+            int need = (int)Tall(Look.Font * 0.7f, r.Width) + Strip + Pad; // 字缩到七成还放不下，才临时长高
+            if (need > r.Height) r.Height = need;
+            Area = Inside(r, scr); return;
+        }
+        int w = (int)Math.Min(scr.Width - Em * 2, Math.Max(Em * 22, Math.Min(box.Width, Em * 44)));
+        int h = (int)Math.Max(Tall(Look.Font, w), Em * Look.Font * 2.7f) + Strip + Pad;
+        Area = Inside(Place(box, new Size(w, h), scr, (int)(Em * 0.4f)), scr);
+    }
+    /// 依次试上、下、左、右；都放不下就贴在离对话框最远的一边
+    public static Rectangle Place(Rectangle box, Size s, Rectangle scr, int gap) {
+        int x = Math.Max(scr.Left + gap, Math.Min(box.Left, scr.Right - s.Width - gap));
+        int y = Math.Max(scr.Top + gap, Math.Min(box.Top, scr.Bottom - s.Height - gap));
+        if (box.Top - gap - s.Height >= scr.Top) return new Rectangle(new Point(x, box.Top - gap - s.Height), s);
+        if (box.Bottom + gap + s.Height <= scr.Bottom) return new Rectangle(new Point(x, box.Bottom + gap), s);
+        if (box.Left - gap - s.Width >= scr.Left) return new Rectangle(new Point(box.Left - gap - s.Width, y), s);
+        if (box.Right + gap + s.Width <= scr.Right) return new Rectangle(new Point(box.Right + gap, y), s);
+        bool top = box.Top - scr.Top >= scr.Bottom - box.Bottom;
+        return new Rectangle(new Point(x, top ? scr.Top + gap : scr.Bottom - s.Height - gap), s);
+    }
+
+    string[] Labels { get { return new[] { Look.Auto ? "自动翻译 开" : "自动翻译 关", "重新框", "样式", "收起" }; } }
+    Rectangle[] Buttons() {
+        var r = new Rectangle[4]; float k = Em * 0.62f, right = Area.Width - Em * 0.4f; var t = Labels;
+        for (int i = 3; i >= 0; i--) { float w = k * (t[i].Length - (i == 0 ? 0.5f : 0)) + k * 1.1f; right -= w; r[i] = Rectangle.Round(new RectangleF(right, Em * 0.12f, w, Em * 1.0f)); right -= k * 0.25f; }
+        return r;
+    }
+    int ButtonAt(Point p) { var b = Buttons(); for (int i = 0; i < b.Length; i++) if (b[i].Contains(p)) return i; return -1; }
+    public Point UnderStyle { get { var b = Buttons()[2]; return new Point(Area.X + b.X, Area.Y + b.Bottom); } }
+    protected override int EdgeAt(Point p) {
+        int g = Math.Max(7, (int)(Em * 0.35f)), e = 0;
+        if (p.X < g) e |= 1; else if (p.X >= Area.Width - g) e |= 2;
+        if (p.Y < g) e |= 4; else if (p.Y >= Area.Height - g) e |= 8;
+        return e != 4 || ButtonAt(p) < 0 ? e : 0;
+    }
+    protected override void Clicked(Point p) { int b = ButtonAt(p); if (b >= 0 && Pressed != null) Pressed(b); }
+    protected override void OnMouseMove(MouseEventArgs e) {
+        if (pressed) { base.OnMouseMove(e); return; }
+        int b = ButtonAt(e.Location), at = b >= 0 ? 0 : EdgeAt(e.Location);
+        Cursor = b >= 0 ? Cursors.Hand : at == 0 ? Cursors.SizeAll : at == 1 || at == 2 ? Cursors.SizeWE : at == 4 || at == 8 ? Cursors.SizeNS : at == 5 || at == 10 ? Cursors.SizeNWSE : Cursors.SizeNESW;
+        if (!hover || b != hot) { hover = true; hot = b; Render(); }
+        leave.Start();
+    }
+
+    public override Bitmap Draw() {
+        var bmp = new Bitmap(Area.Width, Area.Height, PixelFormat.Format32bppPArgb);
+        Color back = Color.FromArgb(unchecked((int)0xFF000000) | Look.Back);
+        bool dark = back.R * 77 + back.G * 150 + back.B * 29 < 128 * 256;
+        Color ink = dark ? Color.White : Color.FromArgb(25, 27, 33), halo = dark ? Color.Black : Color.White;
+        using (var g = Graphics.FromImage(bmp)) {
+            g.SmoothingMode = SmoothingMode.AntiAlias; g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+            var full = new RectangleF(0.5f, 0.5f, bmp.Width - 1.5f, bmp.Height - 1.5f);
+            using (var p = Round(full, Em * 0.8f)) {
+                using (var br = new SolidBrush(Color.FromArgb(Math.Max(3, Look.Alpha * 255 / 100), back))) g.FillPath(br, p); // 全透明的地方鼠标点不到，留一点点
+                if (hover) using (var pen = new Pen(Color.FromArgb(110, ink), 1.2f)) g.DrawPath(pen, p);
+            }
+            var room = new RectangleF(Pad, Strip, bmp.Width - Pad * 2, bmp.Height - Strip - Pad * 0.4f);
+            float k = Look.Font;
+            while (k > Look.Font * 0.7f && Tall(k, bmp.Width) > room.Height) k -= Look.Font * 0.05f;
+            using (var f = MakeFont(k)) {
+                if (Look.Alpha < 70) using (var br = new SolidBrush(Color.FromArgb(170, halo))) // 背景淡的时候描个边，免得看不清
+                    foreach (var o in new[] { new PointF(-1.5f, 0), new PointF(1.5f, 0), new PointF(0, -1.5f), new PointF(0, 1.5f), new PointF(1.1f, 1.1f), new PointF(-1.1f, -1.1f) }) g.DrawString(Words, f, br, new RectangleF(room.X + o.X, room.Y + o.Y, room.Width, room.Height), Format);
+                using (var br = new SolidBrush(Color.FromArgb(Dim ? 150 : 255, ink))) g.DrawString(Words, f, br, room, Format);
+            }
+            if (hover) {
+                var r = Buttons(); var t = Labels;
+                using (var f = new Font("Microsoft YaHei UI", Em * 0.6f, GraphicsUnit.Pixel)) using (var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+                    for (int i = 0; i < r.Length; i++) {
+                        bool on = i == 0 && Look.Auto;
+                        using (var p = Round(r[i], Em * 0.45f)) using (var br = new SolidBrush(on ? Color.FromArgb(i == hot ? 255 : 225, 58, 122, 200) : Color.FromArgb(i == hot ? 110 : 60, 128, 134, 150))) g.FillPath(br, p);
+                        using (var br = new SolidBrush(on ? Color.White : ink)) g.DrawString(t[i], f, br, r[i], mid);
+                    }
+            }
+        }
+        return bmp;
+    }
+    protected override void Dispose(bool d) { if (d) leave.Dispose(); base.Dispose(d); }
+}
+
+/// 框选：把当前画面定住，拖一个框。Esc 或右键取消
+class Picker : Form {
+    readonly Bitmap shot, dark; Point from; Rectangle sel; bool drag;
+    public Rectangle Picked;
+    public Picker() {
+        var v = SystemInformation.VirtualScreen;
+        shot = Shot.Take(v); dark = new Bitmap(shot);
+        using (var g = Graphics.FromImage(dark)) using (var b = new SolidBrush(Color.FromArgb(110, 0, 0, 0))) g.FillRectangle(b, 0, 0, v.Width, v.Height);
+        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
+        TopMost = true; DoubleBuffered = true; KeyPreview = true; Cursor = Cursors.Cross; Bounds = v;
+        KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Close(); };
+        MouseDown += (s, e) => { if (e.Button == MouseButtons.Left) { from = e.Location; sel = Rectangle.Empty; drag = true; } else Close(); };
+        MouseMove += (s, e) => { if (!drag) return; var old = sel;
+            sel = Rectangle.FromLTRB(Math.Min(from.X, e.X), Math.Min(from.Y, e.Y), Math.Max(from.X, e.X), Math.Max(from.Y, e.Y));
+            var u = old.IsEmpty ? sel : Rectangle.Union(old, sel); u.Inflate(4, 4); Invalidate(u); };
+        MouseUp += (s, e) => { if (!drag) return; drag = false;
+            if (sel.Width < 20 || sel.Height < 12) { sel = Rectangle.Empty; Invalidate(); return; }
+            Picked = new Rectangle(sel.X + Left, sel.Y + Top, sel.Width, sel.Height); Close(); };
+    }
+    protected override void OnShown(EventArgs e) { base.OnShown(e); Activate(); Native.SetForegroundWindow(Handle); }
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+    protected override void OnPaint(PaintEventArgs e) {
+        e.Graphics.DrawImage(dark, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel);
+        if (sel.IsEmpty) return;
+        e.Graphics.DrawImage(shot, sel, sel, GraphicsUnit.Pixel);
+        using (var p = new Pen(Color.FromArgb(120, 190, 255), 2)) e.Graphics.DrawRectangle(p, sel);
+    }
+    protected override void Dispose(bool d) { if (d) { shot.Dispose(); dark.Dispose(); } base.Dispose(d); }
+}
+
+/// 设置窗口：打开程序先看到它，关掉后只剩悬浮窗
+class Desk : Form {
+    readonly App app; readonly Settings set; readonly float k; readonly PictureBox view = new PictureBox(); readonly Bubble sample; bool filling;
+    readonly CheckBox auto = new CheckBox(); readonly TrackBar alpha = new TrackBar(), size = new TrackBar(); readonly Label alphaText = new Label(), sizeText = new Label(), state = new Label(), said = new Label();
+    readonly RadioButton local = new RadioButton(), online = new RadioButton(); readonly TextBox url = new TextBox(), model = new TextBox(), key = new TextBox(); readonly Button test = new Button();
+    static readonly Color Ink = Color.FromArgb(32, 36, 44), Soft = Color.FromArgb(105, 112, 125), Blue = Color.FromArgb(47, 111, 190), Page = Color.FromArgb(244, 246, 249);
+
+    public Desk(App a, Bitmap icon) {
+        app = a; set = a.set; using (var g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96f;
+        sample = new Bubble(set) { Words = "“……你终于来了。” 他抬起头，雨水顺着脸颊滑落。" };
+        Text = "截图翻译"; AutoScaleMode = AutoScaleMode.None; Font = new Font("Microsoft YaHei UI", 13 * k, GraphicsUnit.Pixel); BackColor = Page; ForeColor = Ink;
+        FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; StartPosition = FormStartPosition.CenterScreen; ClientSize = S(560, 742);
+        if (icon != null) { Icon = App.SmallIcon(32); Controls.Add(new PictureBox { Image = icon, SizeMode = PictureBoxSizeMode.Zoom, Bounds = R(20, 14, 46, 46) }); }
+        Put(this, new Label { Text = "截图翻译", Font = new Font(Font.FontFamily, 20 * k, FontStyle.Bold, GraphicsUnit.Pixel) }, 76, 12, 200, 30);
+        state.ForeColor = Soft; Put(this, state, 77, 41, 460, 22);
+
+        var pick = new Button { Text = "框选对话框（F9）" }; Main(pick); Put(this, pick, 20, 74, 254, 40); pick.Click += delegate { Hide(); app.Later(() => app.Pick(true)); };
+        var fold = new Button { Text = "收起 / 展开悬浮窗（Shift+F8）" }; Plain(fold); Put(this, fold, 286, 74, 254, 40); fold.Click += delegate { Hide(); app.Later(app.Toggle); };
+
+        var look = Card("译文框", 126, 318);
+        view.Bounds = R(16, 38, 488, 96); look.Controls.Add(view); view.Paint += (o, e) => Preview(e.Graphics);
+        Put(look, new Label { Text = "背景颜色" }, 16, 146, 76, 24); int x = 96;
+        foreach (var c in App.Colors) { int v = c.Value; var b = new Button { BackColor = App.Rgb(v), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand, AccessibleName = c.Key }; b.FlatAppearance.BorderColor = Color.FromArgb(170, 176, 188); Put(look, b, x, 145, 28, 26); b.Click += delegate { set.Back = v; Changed(); }; new ToolTip().SetToolTip(b, c.Key); x += 36; }
+        var more = new Button { Text = "自己选…" }; Plain(more); Put(look, more, x + 4, 143, 84, 30); more.Click += delegate { using (var d = new ColorDialog { FullOpen = true, Color = App.Rgb(set.Back) }) if (d.ShowDialog(this) == DialogResult.OK) { set.Back = d.Color.ToArgb() & 0xFFFFFF; Changed(); } };
+        Slider(look, "背景浓度", alpha, alphaText, 182, 0, 100); alpha.ValueChanged += delegate { if (!filling) { set.Alpha = alpha.Value; Changed(); } };
+        Slider(look, "字号", size, sizeText, 220, 70, 180); size.ValueChanged += delegate { if (!filling) { set.Font = size.Value / 100f; Changed(); } };
+        auto.Text = "翻页时自动翻译"; Put(look, auto, 18, 264, 180, 28); auto.CheckedChanged += delegate { if (!filling) app.SetAuto(auto.Checked); };
+        var home = new Button { Text = "位置和大小恢复默认" }; Plain(home); Put(look, home, 332, 262, 172, 32); home.Click += delegate { set.Moved = false; Changed(); };
+        Put(look, new Label { Text = "位置和大小直接在悬浮窗上拖、拉边就行，会自动记住。", ForeColor = Soft }, 16, 294, 488, 20);
+
+        var from = Card("谁来翻译", 456, 232);
+        local.Text = "本机 Qwen（不联网，免费）"; Put(from, local, 18, 36, 230, 26); online.Text = "在线大模型 API（可选）"; Put(from, online, 262, 36, 230, 26);
+        online.CheckedChanged += delegate { if (!filling) { set.Online = online.Checked; set.Save(); } Lights(); };
+        Field(from, "接口地址", url, 70); Field(from, "模型名", model, 104); Field(from, "Key", key, 138); key.UseSystemPasswordChar = true;
+        EventHandler keep = delegate { if (filling) return; set.Url = url.Text.Trim(); set.Model = model.Text.Trim(); set.SetKey(key.Text.Trim()); set.Save(); };
+        url.Leave += keep; model.Leave += keep; key.Leave += keep; Deactivate += keep; FormClosing += (o, e) => keep(o, e);
+        test.Text = "试译一句"; Plain(test); Put(from, test, 404, 170, 100, 32); test.Click += async delegate { keep(null, null); test.Enabled = false; said.ForeColor = Soft; said.Text = "正在试…"; string r = await app.TryOut(); if (IsDisposed) return; said.Text = r; test.Enabled = true; };
+        said.ForeColor = Soft; Put(from, said, 16, 168, 380, 38);
+        Put(from, new Label { Text = "认字始终在本机。用在线 API 时，会发送原文和前几句对话，不发截图。", ForeColor = Soft }, 16, 208, 488, 20);
+
+        Put(this, new Label { Text = "F8 立即翻一次    Shift+F9 临时框一次    关掉这个窗口不会退出", ForeColor = Soft }, 20, 704, 420, 22);
+        var quit = new Button { Text = "退出程序" }; Plain(quit); Put(this, quit, 446, 698, 94, 32); quit.Click += delegate { keep(null, null); app.Close(); };
+        FormClosing += (o, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
+        Activated += delegate { Fill(); }; Fill();
+    }
+    Size S(int w, int h) { return new Size((int)(w * k), (int)(h * k)); }
+    Rectangle R(int x, int y, int w, int h) { return new Rectangle((int)(x * k), (int)(y * k), (int)(w * k), (int)(h * k)); }
+    void Put(Control on, Control c, int x, int y, int w, int h) { c.Bounds = R(x, y, w, h); var l = c as Label; if (l != null) { l.AutoSize = false; l.TextAlign = h > 30 ? ContentAlignment.TopLeft : ContentAlignment.MiddleLeft; l.BackColor = Color.Transparent; } on.Controls.Add(c); }
+    Panel Card(string title, int y, int h) {
+        var p = new Panel { BackColor = Color.White }; Put(this, p, 20, y, 520, h);
+        p.Paint += (o, e) => { using (var pen = new Pen(Color.FromArgb(222, 226, 233))) e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1); };
+        Put(p, new Label { Text = title, Font = new Font(Font.FontFamily, 14 * k, FontStyle.Bold, GraphicsUnit.Pixel) }, 14, 8, 300, 24); return p;
+    }
+    static void Main(Button b) { b.FlatStyle = FlatStyle.Flat; b.FlatAppearance.BorderSize = 0; b.BackColor = Blue; b.ForeColor = Color.White; b.Cursor = Cursors.Hand; }
+    static void Plain(Button b) { b.FlatStyle = FlatStyle.Flat; b.FlatAppearance.BorderColor = Color.FromArgb(200, 206, 216); b.BackColor = Color.White; b.Cursor = Cursors.Hand; }
+    void Slider(Control on, string name, TrackBar t, Label val, int y, int lo, int hi) { Put(on, new Label { Text = name }, 16, y, 76, 26); t.AutoSize = false; t.TickStyle = TickStyle.None; t.Minimum = lo; t.Maximum = hi; t.LargeChange = 10; t.BackColor = Color.White; Put(on, t, 88, y, 350, 30); Put(on, val, 446, y, 58, 26); }
+    void Field(Control on, string name, TextBox t, int y) { Put(on, new Label { Text = name }, 16, y, 76, 26); t.BorderStyle = BorderStyle.FixedSingle; Put(on, t, 96, y, 408, 26); }
+    void Lights() { url.Enabled = model.Enabled = key.Enabled = online.Checked; }
+    void Changed() { Fill(); app.Restyle(false); }
+    public void Fill() {
+        filling = true;
+        alpha.Value = Math.Max(0, Math.Min(100, set.Alpha)); size.Value = Math.Max(70, Math.Min(180, (int)Math.Round(set.Font * 100))); alphaText.Text = set.Alpha == 0 ? "只留字" : set.Alpha + "%"; sizeText.Text = size.Value + "%";
+        auto.Checked = set.Auto; online.Checked = set.Online; local.Checked = !set.Online;
+        if (!url.Focused) url.Text = set.Url; if (!model.Focused) model.Text = set.Model; if (!key.Focused) key.Text = set.GetKey();
+        filling = false; Lights(); view.Invalidate();
+    }
+    public void Tell(string t) { state.Text = t; }
+    void Preview(Graphics g) {
+        using (var b = new LinearGradientBrush(view.ClientRectangle, Color.FromArgb(58, 74, 66), Color.FromArgb(172, 160, 128), 20f)) g.FillRectangle(b, view.ClientRectangle);
+        sample.Em = 17 * k; sample.Area = new Rectangle(0, 0, view.Width - (int)(28 * k), view.Height - (int)(16 * k)); using (var b = sample.Draw()) g.DrawImage(b, 14 * k, 8 * k);
+    }
+    protected override void Dispose(bool d) { if (d) sample.Dispose(); base.Dispose(d); }
+}
+
+class App : Form {
+    public readonly Settings set; readonly Engine engine; public readonly Desk desk; public readonly Bubble bubble; public readonly Ball ball; readonly NotifyIcon tray = new NotifyIcon();
+    readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 200 }; readonly Watcher watcher = new Watcher();
+    readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew(); ContextMenuStrip menu;
+    CancellationTokenSource job; bool picking, menuOpen; int beat; string shown = "";
+    public bool AnyFront; // 自测用：不管谁在最前面都盯
+    public Action<string, string> Translated; // 自测用
+    IntPtr game; RectangleF rel; Rectangle abs, lastBox; bool follow; // 对话框位置：跟着游戏窗口走，窗口没了就用屏幕位置
+
+    public App(Settings s) {
+        set = s; engine = new Engine(s); bubble = new Bubble(s); ball = new Ball(LoadPicture("ball.png"));
+        ShowInTaskbar = false; FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual; Bounds = new Rectangle(-32000, -32000, 1, 1);
+        tray.Icon = SmallIcon(SystemInformation.SmallIconSize.Width);
+        tray.Text = "截图翻译"; menu = BuildMenu(); tray.ContextMenuStrip = menu;
+        tray.MouseClick += (o, e) => { if (e.Button == MouseButtons.Left) OpenDesk(); };
+        ball.Tapped += () => Expand(true); ball.MouseUp += (o, e) => { if (e.Button == MouseButtons.Right) OpenMenu(Cursor.Position); };
+        ball.Dropped += () => { ball.Area = Floating.Inside(ball.Area, Screen.FromRectangle(ball.Area).Bounds); ball.Render(); set.BallMoved = true; set.BallX = ball.Area.X; set.BallY = ball.Area.Y; set.Save(); };
+        bubble.MouseUp += (o, e) => { if (e.Button == MouseButtons.Right) OpenMenu(Cursor.Position); };
+        bubble.Dropped += Remember;
+        bubble.Pressed += b => { if (b == 0) SetAuto(!set.Auto); else if (b == 1) Pick(true); else if (b == 2) OpenMenu(bubble.UnderStyle); else Collapse(); };
+        tick.Tick += delegate { Watch(); }; desk = new Desk(this, LoadPicture());
+    }
+    public void OpenDesk() { desk.Fill(); desk.Show(); if (desk.WindowState == FormWindowState.Minimized) desk.WindowState = FormWindowState.Normal; desk.Activate(); }
+    public async Task<string> TryOut() {
+        try { return "おはよう、よく眠れた？\n→ " + await engine.Translate("おはよう、よく眠れた？", false, CancellationToken.None); } catch (UserError e) { return e.Message; } catch (Exception e) { return "出错了：" + e.Message; }
+    }
+    public static Color Rgb(int v) { return Color.FromArgb(unchecked((int)0xFF000000) | v); }
+    public static readonly KeyValuePair<string, int>[] Colors = { P("深灰（默认）", 0x1C1E26), P("纯黑", 0x000000), P("深蓝", 0x14284B), P("酒红", 0x4A1624), P("米黄", 0xF6ECD2), P("白色", 0xFFFFFF) };
+    static KeyValuePair<string, int> P(string n, int v) { return new KeyValuePair<string, int>(n, v); }
+    /// 从 app.ico 里挑最接近的一张：16、20 只有脸，更大的带字
+    public static Icon SmallIcon(int want) {
+        using (var s = typeof(App).Assembly.GetManifestResourceStream("app.ico")) {
+            if (s == null) return SystemIcons.Application;
+            var a = new byte[s.Length]; s.Read(a, 0, a.Length); int n = BitConverter.ToUInt16(a, 4), best = 0, size = 0;
+            for (int i = 0; i < n; i++) { int w = a[6 + i * 16] == 0 ? 256 : a[6 + i * 16]; if (size < want ? w > size : w >= want && w < size) { best = i; size = w; } }
+            using (var ms = new MemoryStream(a, BitConverter.ToInt32(a, 18 + best * 16), BitConverter.ToInt32(a, 14 + best * 16))) using (var b = new Bitmap(ms)) return Icon.FromHandle(b.GetHicon());
+        }
+    }
+    static Bitmap LoadPicture(string name = "icon.png") { using (var s = typeof(App).Assembly.GetManifestResourceStream(name)) return s == null ? null : new Bitmap(s); }
+
+    // ---- 菜单 ----
+    ContextMenuStrip BuildMenu() {
+        var m = new ContextMenuStrip(); var auto = new ToolStripMenuItem("自动翻译", null, delegate { SetAuto(!set.Auto); });
+        var color = new ToolStripMenuItem("背景颜色"); var alpha = new ToolStripMenuItem("背景透明度"); var size = new ToolStripMenuItem("字号");
+        foreach (var c in Colors) {
+            var v = c.Value; var chip = new Bitmap(16, 16); using (var g = Graphics.FromImage(chip)) { g.Clear(Color.FromArgb(unchecked((int)0xFF000000) | v)); g.DrawRectangle(Pens.Gray, 0, 0, 15, 15); }
+            color.DropDownItems.Add(new ToolStripMenuItem(c.Key, chip, delegate { set.Back = v; Restyle(true); })); }
+        color.DropDownItems.Add(new ToolStripMenuItem("自己选…", null, delegate {
+            using (var d = new ColorDialog { FullOpen = true, Color = Color.FromArgb(unchecked((int)0xFF000000) | set.Back) }) if (d.ShowDialog(this) == DialogResult.OK) { set.Back = d.Color.ToArgb() & 0xFFFFFF; Restyle(true); } }));
+        foreach (var a in new[] { 100, 92, 75, 55, 30, 0 }) { var v = a; alpha.DropDownItems.Add(new ToolStripMenuItem(a == 100 ? "不透明" : a == 0 ? "只留文字" : "浓度 " + a + "%", null, delegate { set.Alpha = v; Restyle(true); }) { Tag = a }); }
+        foreach (var f in new[] { new { N = "小", V = 0.8f }, new { N = "标准", V = 1f }, new { N = "大", V = 1.25f }, new { N = "特大", V = 1.5f } }) { var v = f.V; size.DropDownItems.Add(new ToolStripMenuItem(f.N, null, delegate { set.Font = v; Restyle(true); }) { Tag = v }); }
+        m.Items.AddRange(new ToolStripItem[] { auto, color, alpha, size,
+            new ToolStripMenuItem("位置和大小恢复默认", null, delegate { set.Moved = false; Restyle(true); }), new ToolStripMenuItem("更多设置…", null, delegate { OpenDesk(); }), new ToolStripSeparator(),
+            new ToolStripMenuItem("现在翻译一次（F8）", null, delegate { Later(Go); }), new ToolStripMenuItem("重新框对话框（F9）", null, delegate { Later(() => Pick(true)); }),
+            new ToolStripMenuItem("临时框一次（Shift+F9）", null, delegate { Later(() => Pick(false)); }), new ToolStripMenuItem("收起 / 展开（Shift+F8）", null, delegate { Later(Toggle); }),
+            new ToolStripSeparator(), new ToolStripMenuItem("退出", null, delegate { Close(); }) });
+        m.Opening += delegate { menuOpen = true; auto.Checked = set.Auto;
+            foreach (ToolStripMenuItem i in alpha.DropDownItems) i.Checked = (int)i.Tag == set.Alpha; foreach (ToolStripMenuItem i in size.DropDownItems) i.Checked = (float)i.Tag == set.Font; };
+        m.Closed += delegate { menuOpen = false; };
+        return m;
+    }
+    public void Later(Action a) { var t = new System.Windows.Forms.Timer { Interval = 200 }; t.Tick += delegate { t.Dispose(); a(); }; t.Start(); } // 等菜单收起再截图
+    void OpenMenu(Point at) { Native.SetForegroundWindow(Handle); menu.Show(at); } // 先拿到焦点，点别处菜单才会自己收起
+    public void Restyle(bool back) { set.Save(); if (bubble.Visible) { bubble.Fit(Box(), Scr()); bubble.Render(); Shield(Box()); } if (back && game != IntPtr.Zero) Native.SetForegroundWindow(game); }
+    public void SetAuto(bool on) { set.Auto = on; set.Save(); if (on) watcher.Reset(); bubble.Render(); }
+    void Remember() { var b = Box(); bubble.Area = Floating.Inside(bubble.Area, Screen.FromRectangle(bubble.Area).Bounds);
+        set.Moved = true; set.Dx = bubble.Area.X - b.X; set.Dy = bubble.Area.Y - b.Y; set.W = bubble.Area.Width; set.H = bubble.Area.Height; set.Save(); bubble.Render(); Shield(b); }
+
+    // ---- 启动、快捷键 ----
+    protected override void SetVisibleCore(bool v) { if (!IsHandleCreated) CreateHandle(); base.SetVisibleCore(false); }
+    public void Start(bool keys) {
+        var h = Handle; var bad = new List<string>();
+        if (keys) {
+            if (!Native.RegisterHotKey(h, 1, 0x4000, 0x77)) bad.Add("F8");
+            if (!Native.RegisterHotKey(h, 2, 0x4000, 0x78)) bad.Add("F9");
+            if (!Native.RegisterHotKey(h, 3, 0x4004, 0x78)) bad.Add("Shift+F9");
+            if (!Native.RegisterHotKey(h, 4, 0x4004, 0x77)) bad.Add("Shift+F8");
+            tray.Visible = true;
+if (bad.Count > 0) tray.ShowBalloonTip(5000, "截图翻译", string.Join("、", bad) + " 被别的软件占用了，可以在设置窗口或右键小圆球来操作。", ToolTipIcon.None);
+            OpenDesk();
+        }
+        ShowBall(); tick.Start();
+        WarmUp();
+    }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x312) switch (m.WParam.ToInt32()) { case 1: Go(); break; case 2: Pick(true); break; case 3: Pick(false); break; case 4: Toggle(); break; }
+        base.WndProc(ref m);
+    }
+    async void WarmUp() {
+        desk.Tell("正在把本机 Qwen 装进显存…");
+        try { await engine.Warm(); desk.Tell("本机 Qwen 已就绪"); } catch (UserError) { desk.Tell("没连上本机 Qwen，请先打开 Ollama"); } catch (Exception e) { desk.Tell("本机 Qwen 出错：" + e.Message); }
+    }
+    void Stop() { if (job != null) { job.Cancel(); job = null; } }
+
+    // ---- 收起、展开 ----
+    void ShowBall() {
+        var scr = set.BallMoved ? Screen.FromPoint(new Point(set.BallX, set.BallY)).Bounds : Scr(); int d = Math.Max(40, scr.Height / 22);
+        var at = set.BallMoved ? new Point(set.BallX, set.BallY) : new Point(scr.Right - d - d / 3, scr.Top + scr.Height / 3);
+        ball.Area = Floating.Inside(new Rectangle(at, new Size(d, d)), scr); ball.Open();
+    }
+    public void Collapse() { Stop(); bubble.Hide(); bubble.Hover = false; ShowBall(); }
+    public void Expand(bool now) {
+        if (abs.IsEmpty && !Recall()) { Pick(true); return; }
+        ball.Hide(); bubble.Fit(Box(), Scr()); bubble.Open(); watcher.Reset();
+        if (now) Translate(Box(), true, false, null);
+    }
+    public void Toggle() { if (picking) return; if (bubble.Visible) Collapse(); else Expand(true); }
+    void Go() { if (picking) return; if (bubble.Visible && !abs.IsEmpty) Translate(Box(), true, false, null); else Expand(true); }
+
+    // ---- 框选 ----
+    Rectangle Scr() { return abs.IsEmpty ? Screen.PrimaryScreen.Bounds : Screen.FromRectangle(Box()).Bounds; }
+    Rectangle Box() {
+        var c = follow ? Native.ClientArea(game) : Rectangle.Empty;
+        if (c.Width < 1 || c.Height < 1) return abs;
+        return new Rectangle(c.X + (int)Math.Round(rel.X * c.Width), c.Y + (int)Math.Round(rel.Y * c.Height), (int)Math.Round(rel.Width * c.Width), (int)Math.Round(rel.Height * c.Height));
+    }
+    /// 重开程序后，还是同一个游戏就接着用上次框的位置
+    bool Recall() {
+        var w = Native.GetForegroundWindow(); var c = Native.ClientArea(w);
+        if (set.Game.Length == 0 || c.Width < 50 || Native.Title(w) != set.Game) return false;
+        game = w; follow = true; rel = new RectangleF(set.X, set.Y, set.Wide, set.High); abs = Box(); return true;
+    }
+    public void Aim(Rectangle r, IntPtr w) {
+        abs = r; game = w; follow = false; engine.Forget(); watcher.Reset(); shown = "";
+        var c = Native.ClientArea(w);
+        if (c.Width > 0 && c.Height > 0 && c.Contains(r)) {
+            follow = true; rel = new RectangleF((r.X - c.X) / (float)c.Width, (r.Y - c.Y) / (float)c.Height, r.Width / (float)c.Width, r.Height / (float)c.Height);
+            set.Game = Native.Title(w); set.X = rel.X; set.Y = rel.Y; set.Wide = rel.Width; set.High = rel.Height; set.Save();
+        }
+    }
+    public void Pick(bool keep) {
+        if (picking) return;
+        picking = true; Stop(); desk.Hide(); bubble.Hide(); ball.Hide(); Native.DwmFlush(); Rectangle r;
+        try { using (var p = new Picker()) { p.ShowDialog(); r = p.Picked; } } finally { picking = false; }
+        if (r.IsEmpty) { if (abs.IsEmpty) ShowBall(); else Expand(false); return; }
+        Later(() => { // 等框选画面消失
+            var w = Native.RootAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
+            if (keep || abs.IsEmpty) Aim(r, w);
+            if (w != IntPtr.Zero) Native.SetForegroundWindow(w);
+            Expand(false); Translate(r, keep, false, null);
+        });
+    }
+
+    // ---- 自动翻译 ----
+    bool GameInFront() {
+        if (AnyFront || game == IntPtr.Zero) return true;
+        return Native.GetForegroundWindow() == game; // 切到别的软件就停，不去看别的画面
+    }
+    void Watch() {
+        if (++beat % 5 == 0) { bubble.OnTop(); ball.OnTop(); }
+        if (picking || menuOpen || !bubble.Visible || bubble.Dragging || abs.IsEmpty) return;
+        var box = Box();
+        if (box != lastBox) { lastBox = box; bubble.Fit(box, Scr()); bubble.Render(); }
+        if (!set.Auto || !GameInFront()) return;
+        box.Intersect(SystemInformation.VirtualScreen); if (box.Width < 8 || box.Height < 8 || !Shield(box)) return;
+        Bitmap b = null;
+        try { b = Shot.Take(box); if (watcher.Feed(b, clock.ElapsedMilliseconds)) { Translate(box, true, true, b); b = null; } }
+        catch (System.ComponentModel.Win32Exception) { } // 锁屏时截不了，过会儿再说
+        finally { if (b != null) b.Dispose(); }
+    }
+    bool shielded;
+    /// 译文框压在原文上时，让截图看不到译文框；没压着就不设，免得你自己截图也截不到它
+    bool Shield(Rectangle box) {
+        bool over = bubble.Visible && bubble.Area.IntersectsWith(box);
+        if (over == shielded) return true;
+        if (!Native.SetWindowDisplayAffinity(bubble.Handle, over ? 0x11u : 0u)) { if (over && !bubble.Dim) { bubble.Words = "译文框挡住原文了，请挪开一点。"; bubble.Dim = true; bubble.Render(); } return !over; }
+        shielded = over; Native.DwmFlush(); return true;
+    }
+
+    async void Translate(Rectangle r, bool keep, bool auto, Bitmap ready) {
+        Stop(); var mine = job = new CancellationTokenSource(); string before = bubble.Words; bool wasDim = bubble.Dim;
+        try {
+            r.Intersect(SystemInformation.VirtualScreen);
+            if (r.Width < 8 || r.Height < 8) throw new UserError("对话框的位置跑到屏幕外了，请重新框一次。");
+            if (ready == null) { Shield(r); ready = Shot.Take(r);
+                if (keep) watcher.Mark(ready); else using (var main = Shot.Take(Box())) watcher.Mark(main); } // 临时框的译文留着，等对话框翻页再换
+            using (var bmp = Shot.Fit(ready)) {
+                if (Shot.Blank(bmp)) { if (auto) return; throw new UserError("截不到画面。请把游戏改成窗口或无边框模式再试。"); }
+                if (auto && before.Length > 0) { bubble.Dim = true; bubble.Render(); } else Say("翻译中…", true);
+                string src = await engine.Read(bmp, mine.Token);
+                if (mine != job) return;
+                if (auto && src == shown) { watcher.Same(); bubble.Dim = false; bubble.Render(); return; }
+                string t = await engine.Translate(src, keep, mine.Token);
+                if (mine != job) return;
+                shown = src; watcher.Real(); Say(t, false); if (Translated != null) Translated(src, t);
+            }
+        } catch (OperationCanceledException) { }
+        catch (NoText e) { if (mine == job) { if (auto) { bubble.Dim = wasDim; bubble.Render(); } else Say(e.Message, true); } }
+        catch (UserError e) { if (mine == job) { shown = ""; Say(e.Message, true); } }
+        catch (Exception e) { if (mine == job) { shown = ""; Say("出错了：" + e.Message, true); } }
+    }
+    void Say(string t, bool dim) { if (!bubble.Visible) return; bubble.Words = t; bubble.Dim = dim; bubble.Fit(Box(), Scr()); bubble.Render(); }
+
+    protected override void OnFormClosed(FormClosedEventArgs e) {
+        for (int i = 1; i <= 4; i++) Native.UnregisterHotKey(Handle, i);
+        tick.Dispose(); Stop(); tray.Visible = false; tray.Dispose(); bubble.Dispose(); ball.Dispose(); desk.Dispose(); base.OnFormClosed(e); Application.ExitThread();
+    }
+}
+
+static class Program {
+    public static void Prepare() {
+        try { if (!Native.SetProcessDpiAwarenessContext(new IntPtr(-4))) Native.SetProcessDPIAware(); } catch (EntryPointNotFoundException) { Native.SetProcessDPIAware(); }
+        System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072; // TLS 1.2
+        Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+    }
+    [STAThread] static void Main() {
+        Prepare(); bool first;
+        using (var one = new Mutex(true, "Local\\VnTranslateQwen", out first)) {
+            if (!first) { MessageBox.Show("截图翻译已经开着了，点右下角的图标可以打开设置。", "截图翻译"); return; }
+            using (var app = new App(Settings.Load())) { app.Start(true); Application.Run(); }
+        }
+    }
+}
