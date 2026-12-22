@@ -1,4 +1,4 @@
-// 自测，不进正式程序。line：框线和右键菜单，不截屏；ball：小圆球和自动翻译开关，画面和接口都是假的；text：译文的星号、分段、分数，长译文放不放得下；long：一整页英文，要开 Ollama；offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
+// 自测，不进正式程序。line：框线和右键菜单，不截屏；ball：小圆球和自动翻译开关，画面和接口都是假的；text：译文的星号、表格、分段、分数，长译文放不放得下；long：一整页英文和一张表，要开 Ollama；offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.IO; using System.Linq; using System.Text; using System.Text.RegularExpressions; using System.Threading; using System.Windows.Forms;
 
 static class Scene {
@@ -185,6 +185,12 @@ static class TestMain {
     }
     static void Words() {
         foreach (var x in new[] { "**6 结果**\n**6.1 机器翻译**\n正文|6 结果\n6.1 机器翻译\n正文", "## 小结\n正文|小结\n正文", "采用**束搜索**方法|采用束搜索方法", "***重点***：看这里|重点：看这里", "**第一行\n第二行**|第一行\n第二行", "**没有收尾|没有收尾", "* 列表一\n* 列表二|* 列表一\n* 列表二", "*sigh* 好吧|*sigh* 好吧", "2**3**4 等于多少|2**3**4 等于多少", "a * b * c|a * b * c", "#1 房间|#1 房间", "密码：****|密码：****", "没有记号|没有记号" }) { var q = x.Split('|'); string got = Engine.Bare(q[0]); Check("去排版记号 " + q[0].Replace("\n", "/") + " -> " + got.Replace("\n", "/"), got == q[1]); }
+        Action<string, string, string> table = (n, from, to) => { string got = Engine.Bare(from); Check(n + " -> " + got.Replace("\n", "/"), got == to); };
+        table("表格变成一行行字", "表 4：结果\n| 解析器 | WSJ 23 F1 |\n| :--- | :--- |\n| Petrov 等 (2006) [29]，仅 WSJ，判别式 | 90.4 |\n| Transformer（4 层） | 91.3 |\n\n正文", "表 4：结果\n解析器　WSJ 23 F1\nPetrov 等 (2006) [29]，仅 WSJ，判别式　90.4\nTransformer（4 层）　91.3\n\n正文");
+        table("表格后面紧跟正文，空一行", "| 甲 | 乙 |\n|---|---:|\n| 1 | 2 |\n正文", "甲　乙\n1　2\n\n正文"); table("两边没有竖线的表格", "甲 | 乙\n--- | ---\n1 | 2", "甲　乙\n1　2"); table("没有横线的表格", "| 甲 | 乙 |\n| 1 | 2 |", "甲　乙\n1　2");
+        table("空格子、加粗、格子里换行", "| | **甲** |\n|---|---|\n| 一<br>二 | 3 |", "甲\n一 二　3"); table("格子里本来就有的竖线留着", "| 甲 | 乙 |\n|---|---|\n| P(a\\|b) | 2 |", "甲　乙\nP(a|b)　2");
+        foreach (string x in new[] { "|x| + |y| 不小于 |x + y|", "|a| = |b|", "开始 | 读取 | 退出", "第一行 | 甲\n第二行 | 乙", "------", "他说——\n---\n然后走了" }) table("不是表格的不动", x, x);
+        var quick = System.Diagnostics.Stopwatch.StartNew(); Engine.Bare(new string('-', 5000) + "| 甲\n" + new string('|', 3000) + "\n" + string.Concat(Enumerable.Repeat("| -- ", 2000)) + "x"); Check("怪字符很多也不会卡住 " + quick.ElapsedMilliseconds + "ms", quick.ElapsedMilliseconds < 1000);
         string p = string.Concat(Enumerable.Repeat("这是一段比较长的正文", 5)) + "。", h = "6.1 机器翻译";
         Check("长段落之间空一行，标题挨着正文", Engine.Paragraphs(h + "\n" + p + "\n" + p + "\n" + h) == h + "\n" + p + "\n\n" + p + "\n\n" + h);
         Check("短对话不动", Engine.Paragraphs("【花子】\n“真的吗？”\n“太好了！”") == "【花子】\n“真的吗？”\n“太好了！”"); Check("菜单不动", Engine.Paragraphs("保存\n读取\n退出") == "保存\n读取\n退出");
@@ -199,6 +205,17 @@ static class TestMain {
         Check("原文真有分数时不误伤", !Engine.Invented("Less than 1/4 the cost.", "成本不到四分之一。") && !Engine.Invented("About 25% of them left.", "约四分之一的人走了。") && !Engine.Invented("Two-thirds of them, and half of us.", "他们的三分之二，我们的二分之一。") && !Engine.Invented("ten percent", "百分之十"));
         Check("“一小部分”“几分之一”不算编", !Engine.Invented(few, "成本只是一小部分。") && !Engine.Invented(few, "成本只有几分之一。"));
     }
+    /// 画一张论文里那样的表，看译文里数字对不对得上、有没有竖线
+    static void Table(Engine e, string dir) {
+        var rows = new[] { "Parser|Training|Score", "Old Harbour (2006) [29]|news only, discriminative|90.4", "North Shore (2013) [40]|news only, discriminative|90.7", "Our model (4 layers)|news only, discriminative|91.3", "Old Harbour (2009) [14]|semi-supervised|91.8", "Our model (4 layers)|semi-supervised|92.7", "Lighthouse (2015) [23]|multi-task|93.0", "Boathouse (2016) [8]|generative|93.3" };
+        using (var b = new Bitmap(720, 330, PixelFormat.Format24bppRgb)) {
+            using (var g = Graphics.FromImage(b)) using (var f = new Font("Times New Roman", 16, GraphicsUnit.Pixel)) { g.Clear(Color.White); g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias; g.DrawString("Table 4: Our model also works well on sentence parsing", f, Brushes.Black, 150, 10); int y = 40; g.DrawLine(Pens.Black, 100, y, 620, y);
+                foreach (string r in rows) { var c = r.Split('|'); g.DrawString(c[0], f, Brushes.Black, 110, y + 5); g.DrawString(c[1], f, Brushes.Black, 330, y + 5); g.DrawString(c[2], f, Brushes.Black, 560, y + 5); y += 26; if (r == rows[0]) g.DrawLine(Pens.Black, 100, y, 620, y); } g.DrawLine(Pens.Black, 100, y, 620, y);
+                g.DrawString("The results show that our model performs well without any special tuning. It was trained on 40K sentences.", f, Brushes.Black, new RectangleF(40, y + 15, 640, 60)); }
+            b.Save(Path.Combine(dir, "table.png")); e.Forget(); string s = e.Read(b, CancellationToken.None).Result, t = e.Translate(s, false, CancellationToken.None).Result; int at = 0; bool order = true; foreach (string r in rows.Skip(1)) { int k = t.IndexOf(r.Split('|')[2], at); if (k < 0) order = false; else at = k; }
+            Check("表格：数字都在、顺序对、没有竖线和横线", order && !s.Contains("|") && !t.Contains("|") && !t.Contains("---")); log.AppendLine("[认字]\n" + s + "\n[译文]\n" + t);
+        }
+    }
     static void Page(string dir) {
         string page = File.ReadAllText(Path.Combine(dir, "test", "long.txt")).Replace("\r", "").Trim(); var marks = new[] { "1911", "1924", "1938", "[九9] ?年", "1947", "1952", "1969", "1988", "52,?000|5.2 ?万|五万", "2021" };
         using (var b = new Bitmap(720, 900, PixelFormat.Format24bppRgb)) {
@@ -207,6 +224,7 @@ static class TestMain {
             Check("一整页认全了，差 " + Gap(Flat(s), Flat(page)) + " 个字，用了 " + ms + "ms", !cut && Gap(Flat(s), Flat(page)) < 40);
             Check("十段都翻了，用了 " + (w.ElapsedMilliseconds - ms) + "ms，没翻到的：" + string.Join(" ", marks.Where(m => !Regex.IsMatch(t, m))), !e.Cut && marks.All(m => Regex.IsMatch(t, m)) && t.Split(new[] { "\n\n" }, StringSplitOptions.None).Length == 10);
             Check("没把示范句抄进来 " + t.Substring(0, 30), !t.Contains("艾玛")); log.AppendLine(t);
+            Table(e, dir);
             int had = Engine.Long; Engine.Long = 600; e.Forget(); t = e.Translate(s, false, CancellationToken.None).Result; Engine.Long = had; Check("故意把上限压低，真的截断时会知道 " + t.Length + " 字", e.Cut);
             t = e.Translate("Save and quit", false, CancellationToken.None).Result; bool stale = e.Cut; s = e.Read(b, CancellationToken.None).Result; Check("下一次认字后，没翻完的记号会清掉", !e.Cut);
         }

@@ -70,7 +70,30 @@ class Engine {
     public static string Bare(string t) {
         t = Regex.Replace(t, @"(?<![A-Za-z0-9*])(\*{2,3})(?=[^\s*])([^*]+?)(?<=[^\s*])\1(?![A-Za-z0-9*])", "$2");
         t = Regex.Replace(t, @"(?m)^([ \t]*)\*\*(?=[^\s*])|(?<=[^\s*])\*\*(?=[ \t]*\r?$)", "$1"); // 跨行加粗，只剩一头的
-        return Regex.Replace(t, @"(?m)^[ \t]*#{1,6}[ \t]+(?=\S)", "").Trim();
+        return Rows(Regex.Replace(t, @"(?m)^[ \t]*#{1,6}[ \t]+(?=\S)", "")).Trim();
+    }
+    static readonly Regex Rule = new Regex(@"^\s*(?=[^|]*\|)\|?\s*(:-+:?|-{2,}:?|-+:)\s*(\|\s*(:-+:?|-{2,}:?|-+:)\s*)*\|?\s*$"), Cell = new Regex(@"(?<!\\)\|"); // Rule：表头下面那行 | :--- | :--- |
+    static string[] Cells(string line) {
+        string s = line.Trim(); if (s.StartsWith("|")) s = s.Substring(1); if (s.EndsWith("|") && !s.EndsWith("\\|")) s = s.Substring(0, s.Length - 1);
+        return Cell.Split(s).Select(c => Regex.Replace(c.Replace("\\|", "|"), @"<br\s*/?>", " ").Trim()).ToArray();
+    }
+    /// 模型把表格写成 | 甲 | 乙 |，改成一行就是一行字，格子之间空一格。带竖线的普通句子、数学里的 |x| 不动
+    static string Rows(string t) {
+        if (t.IndexOf('|') < 0) return t;
+        var line = t.Replace("\r", "").Split('\n'); var o = new List<string>();
+        for (int i = 0; i < line.Length; ) {
+            int end = i; while (end < line.Length && Cell.IsMatch(line[end])) end++; // 连着的、带竖线的几行
+            if (end == i) { o.Add(line[i++]); continue; }
+            var block = line.Skip(i).Take(end - i).ToArray(); bool ruled = block.Any(b => Rule.IsMatch(b));
+            bool boxed = block.Length > 1 && block.All(b => Regex.IsMatch(b, @"^\s*\|.*\|\s*$")) && block.Select(b => Cells(b).Length).Distinct().Count() == 1 && Cells(block[0]).Length > 1;
+            if (!ruled && !boxed) o.AddRange(block);
+            else {
+                o.AddRange(block.Where(b => !Rule.IsMatch(b)).Select(b => string.Join("　", Cells(b).Where(c => c.Length > 0))).Where(b => b.Length > 0));
+                if (end < line.Length && line[end].Trim().Length > 0) o.Add(""); // 表格和后面的正文隔开
+            }
+            i = end;
+        }
+        return string.Join("\n", o);
     }
     /// 长文章：一段说完了，和下一段之间空一行。对话、菜单、标题这些短的不动
     public static string Paragraphs(string t) {
