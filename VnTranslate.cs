@@ -126,11 +126,20 @@ class Engine {
     /// 字母连着数字的名字，比如 newstest2013、gpt4all：挑出来告诉模型照抄，不然会译成“最新 2013”。Table2 这种是认字时漏了空格，不算
     public static string[] Names(string src) { return Regex.Matches(src, @"(?<![A-Za-z0-9])(?!(?:tables?|fig|figures?|sections?|chapters?|pages?|eq|steps?|parts?|levels?|vol|no)\d)[A-Za-z]{2,}\d+[A-Za-z0-9]*", RegexOptions.IgnoreCase).Cast<Match>().Select(m => m.Value).Distinct().Take(12).ToArray(); }
     static string Role(string lang, string src) { var n = Names(src); return (lang == "日文" ? RoleJa : string.Format(RoleOther, lang)) + Only + (n.Length == 0 ? "" : "这几个是名字，照抄，不翻译：" + string.Join("、", n) + "。"); }
-    static string[] Sample(string lang) {
-        return lang == "英文" ? new[] { "Emma\n\"Wait, really? Yay!\"", "艾玛\n“诶，真的吗？太好了！”" }
+    /// 原文写了说话人：有【名字】，或者第一行只是个短名字、下面才是话
+    public static bool Named(string src) {
+        var line = src.Replace("\r", "").Trim().Split('\n'); string one = line[0].Trim();
+        return Regex.IsMatch(one, @"^[【\[［〔〖]") || line.Length > 1 && one.Length <= 16 && !Regex.IsMatch(one, "[「『“”\"'‘。．.、，,！？!?…—:：;；]");
+    }
+    /// 示范一句怎么译。日文没写说话人时，示范里也不写，不然模型会把【花子】抄过来。英文韩文不会抄，去掉名字反而会让它接话，所以不动
+    static string[] Sample(string lang, bool named) {
+        var eg = lang == "英文" ? new[] { "Emma\n\"Wait, really? Yay!\"", "艾玛\n“诶，真的吗？太好了！”" }
             : lang == "韩文" ? new[] { "수아\n\"어, 정말? 만세!\"", "秀雅\n“诶，真的吗？太好了！”" }
             : new[] { "【花子】\n「えっ、本当に？　やったあ！」", "【花子】\n“诶，真的吗？太好了！”" };
+        return named || lang != "日文" ? eg : eg.Select(x => x.Substring(x.IndexOf('\n') + 1)).ToArray();
     }
+    /// 原文没写说话人，译文开头却冒出【某某】：上文里有名字时也会这样，去掉
+    public static string Nameless(string src, string t) { return Named(src) || src.IndexOf('【') >= 0 ? t : Regex.Replace(t, @"^\s*【[^】\n]{1,16}】\s*(?=\S)", ""); }
     /// 模型偶尔会把原文原样吐回来
     static bool Untranslated(string lang, string src, string t) {
         return lang == "英文" ? !Han.IsMatch(t) && Regex.IsMatch(src, "[A-Za-z]+[^A-Za-z]+[A-Za-z]+") : (lang == "韩文" ? Hangul : Kana).Matches(t).Count > 2;
@@ -267,8 +276,8 @@ class Engine {
         if (again) Forget(); int most = Between(src.Length); double heat = again ? 0.6 : 0; string[][] past;
         lock (history) past = history.ToArray(); bool cut;
         if (past.Length > 0 && past[past.Length - 1][0] == src) return past[past.Length - 1][1];
-        string lang = Lang(src), role = Role(lang, src); var eg = Sample(lang);
-        var msgs = new List<object> { Msg("system", role) }; if (src.Length < 600) { msgs.Add(Msg("user", eg[0])); msgs.Add(Msg("assistant", eg[1])); } // 示范一句怎么译。长文不带，不然模型会把示范也抄进译文
+        string lang = Lang(src), role = Role(lang, src); var eg = Sample(lang, Named(src));
+        var msgs = new List<object> { Msg("system", role) }; if (src.Length < 600) { msgs.Add(Msg("user", eg[0])); msgs.Add(Msg("assistant", eg[1])); } // 长文不带，不然模型会把示范也抄进译文
         int room = 1500; past = past.Reverse().TakeWhile(p => (room -= p[0].Length + p[1].Length) >= 0).Reverse().ToArray(); // 上文太长就少带几段，给这次的留地方
         foreach (var p in past) { msgs.Add(Msg("user", p[0])); msgs.Add(Msg("assistant", p[1])); }
         msgs.Add(Msg("user", src));
@@ -283,7 +292,7 @@ class Engine {
             string t2 = await Ask(new List<object> { Msg("system", role), Msg("user", "把下面的英文翻译成简体中文，只输出中文。原文没写具体比例的地方，就译成“一小部分”“几分之一”这类说法，不要写成具体的分数：\n" + src) }, stop, 0, most).ConfigureAwait(false);
             if (t2.Length > 0 && !Invented(src, t2) && !Untranslated(lang, src, t2) && !Excuse(src, t2) && (cut || !chopped)) { t = t2; cut = chopped; }
         }
-        t = Paragraphs(Bare(t));
+        t = Nameless(src, Paragraphs(Bare(t)));
         bool open = false; t = Regex.Replace(t, "[\"“”]", m => (open = !open) ? "“" : "”"); // 模型偶尔把引号配错
         if (t.Length == 0) throw new UserError("没拿到译文，请再按一次 F8。");
         if (cut) Cut = true;
