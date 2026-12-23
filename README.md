@@ -79,10 +79,13 @@ Windows 上的悬浮翻译。框住屏幕上的一块日文、英文或韩文，
 ## 文件
 
 - `VnTranslate.cs`：全部程序。双击 `build.bat` 就能自己生成 `screen-translate.exe`，用的是 Windows 自带的编译器
-- `dist/`、`.github/workflows/release.yml`：推送 `v` 开头的标签时，GitHub 自动生成 exe、打包并发布
+- `pack.bat`、`dist/`：编译并打成 `release/screen-translate.zip`，里面只有程序、使用说明和许可证。仓库里只有简单图标；本机有 `skin` 文件夹（不上传）时，会换成里面的图
 - `Test.cs`、`test/`：自测和测试图。`line` 查框线和右键菜单，`ball` 查小圆球和自动翻译开关，`text` 查译文的星号、表格、分段、分数和长译文放不放得下，都不截屏；`long` 翻一整页英文和一张表，要开 Ollama；`offline` 测试还需要一张没有放进仓库的游戏截图 `real.png`
-- `art/make.py`：生成图标的脚本，角色原图没有放进仓库
+
+## 致谢
+
+安装包里的小圆球和图标，形象来自 **B 站 @小伙伴Ko**，感谢！形象版权归作者所有，不在 MIT 授权范围内，请不要拿去另用。仓库里不放这些图。
 
 ## 协议
 
-代码用 [MIT](LICENSE) 协议。图标（`app.ico`、`icon.png`、`ball.png`）里的角色形象版权归原作者，不在 MIT 授权范围内。
+代码用 [MIT](LICENSE) 协议。
