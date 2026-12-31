@@ -4,7 +4,7 @@
 
 ## 快速使用
 
-1. 点这个页面上绿色的 **Code** → **Download ZIP**，解压到一个普通文件夹，双击里面的 `build.bat`。窗口里出现 `Done` 就按任意键关掉，旁边会多出一个 `screen-translate.exe`，双击它就打开了。用的是 Windows 自带的工具，不用装别的。弹出“已保护你的电脑”时，点“更多信息”→“仍要运行”，因为程序没有买签名证书。
+1. 在 [Releases](https://github.com/Dekurri/screen-translate/releases) 下载 `screen-translate.zip`，解压到一个普通文件夹，双击 `screen-translate.exe`。弹出“已保护你的电脑”时，点“更多信息”→“仍要运行”，因为程序没有买签名证书。
 2. 在设置窗口里选一种方式：
    - **在线**：选“在线大模型 API”，填接口地址、模型名和 Key，点“测试连接”，变绿就行。什么都不用装，模型要能看图。
    - **本机**：装好 [Ollama](https://ollama.com)，运行ollama。要求本地安装好模型。
@@ -34,4 +34,4 @@
 
 ## 许可证
 
-代码是 [MIT](LICENSE)。
+代码是 [MIT](LICENSE)。想自己改代码，看[开发说明](开发说明.md)。
