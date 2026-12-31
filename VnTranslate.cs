@@ -53,7 +53,7 @@ class NoText : UserError { public NoText(string m) : base(m) { } }
 /// 认字 + 翻译
 class Engine {
     const string Model = "qwen3.5:4b";
-    public static string ReadAsk = "画像の中の文字を、書かれている言語のまま（日本語・英語・韓国語など）、一番上の行から最後の行まで、話者の名前や引用符・かぎ括弧「」も含めて、そのまま正確に書き写してください。翻訳はしないでください。漢字の横や上にある小さなふりがなは書かないでください。文章だけを出力してください。画像に文字が一つもない場合だけ、NONE と出力してください。";
+    public static string ReadAsk = "画像の中の文字を、書かれている言語のまま（日本語・英語・韓国語など）、一番上の行から最後の行まで、話者の名前や引用符・かぎ括弧「」も含めて、そのまま正確に書き写してください。翻訳はしないでください。漢字の横や上にある小さなふりがなは書かないでください。文書や表の場合は、見出し（#）、太字（**）、表（| 区切り）を Markdown で残してください。文章だけを出力してください。画像に文字が一つもない場合だけ、NONE と出力してください。";
     public static string Ollama = "http://127.0.0.1:11434";
     const string RoleJa = "你是日文视觉小说的译者。把用户发来的日文翻译成自然、口语化的简体中文，保留人物的语气。前面的对话是上文，只用来理解人物和情节。只输出这一段的译文，不要解释，不要保留日文假名。";
     const string RoleOther = "你是游戏和软件界面的译者。把用户发来的{0}翻译成自然、口语化的简体中文，保留人物的语气；菜单和按钮译得简短，一行对一行。前面的对话是上文，只用来理解人物和情节。只输出这一段的译文，不要解释，不要保留{0}原文。";
@@ -78,36 +78,8 @@ class Engine {
     }
     /// 译文比原文长出一大截：模型没在翻，是在接话、写诗、讲知识
     public static bool Rambling(string src, string t) { return t.Length > src.Length * 2 + 30; }
-    /// 模型爱加的排版记号：**加粗**、行首的 # 标题。译文框里只会显示成一堆符号。2**3、*sigh* 这类不动
-    public static string Bare(string t) {
-        t = Regex.Replace(t, @"(?<![A-Za-z0-9*])(\*{2,3})(?=[^\s*])([^*]+?)(?<=[^\s*])\1(?![A-Za-z0-9*])", "$2");
-        t = Regex.Replace(t, @"(?m)^([ \t]*)\*\*(?=[^\s*])|(?<=[^\s*])\*\*(?=[ \t]*\r?$)", "$1"); // 跨行加粗，只剩一头的
-        t = Regex.Replace(t, @"\$([A-Za-z\\][A-Za-z0-9\\_{}^]{0,20})\$", "$1"); // 公式外面的 $d_k$
-        return Rows(Regex.Replace(t, @"(?m)^[ \t]*#{1,6}[ \t]+(?=\S)", "")).Trim();
-    }
-    static readonly Regex Rule = new Regex(@"^\s*(?=[^|]*\|)\|?\s*(:-+:?|-{2,}:?|-+:)\s*(\|\s*(:-+:?|-{2,}:?|-+:)\s*)*\|?\s*$"), Cell = new Regex(@"(?<!\\)\|"); // Rule：表头下面那行 | :--- | :--- |
-    static string[] Cells(string line) {
-        string s = line.Trim(); if (s.StartsWith("|")) s = s.Substring(1); if (s.EndsWith("|") && !s.EndsWith("\\|")) s = s.Substring(0, s.Length - 1);
-        return Cell.Split(s).Select(c => Regex.Replace(c.Replace("\\|", "|"), @"<br\s*/?>", " ").Trim()).ToArray();
-    }
-    /// 模型把表格写成 | 甲 | 乙 |，改成一行就是一行字，格子之间空一格。带竖线的普通句子、数学里的 |x| 不动
-    static string Rows(string t) {
-        if (t.IndexOf('|') < 0) return t;
-        var line = t.Replace("\r", "").Split('\n'); var o = new List<string>();
-        for (int i = 0; i < line.Length; ) {
-            int end = i; while (end < line.Length && Cell.IsMatch(line[end])) end++; // 连着的、带竖线的几行
-            if (end == i) { o.Add(line[i++]); continue; }
-            var block = line.Skip(i).Take(end - i).ToArray(); bool ruled = block.Any(b => Rule.IsMatch(b));
-            bool boxed = block.Length > 1 && block.All(b => Regex.IsMatch(b, @"^\s*\|.*\|\s*$")) && block.Select(b => Cells(b).Length).Distinct().Count() == 1 && Cells(block[0]).Length > 1;
-            if (!ruled && !boxed) o.AddRange(block);
-            else {
-                o.AddRange(block.Where(b => !Rule.IsMatch(b)).Select(b => string.Join("　", Cells(b).Where(c => c.Length > 0))).Where(b => b.Length > 0));
-                if (end < line.Length && line[end].Trim().Length > 0) o.Add(""); // 表格和后面的正文隔开
-            }
-            i = end;
-        }
-        return string.Join("\n", o);
-    }
+    /// 只留字，去掉模型爱加的排版记号：**加粗**、行首的 # 标题、表格的竖线。2**3、*sigh* 这类不动
+    public static string Bare(string t, string gap = "　") { return Md.Flat(t, gap); }
     /// 长文章：一段说完了，和下一段之间空一行。对话、菜单、标题这些短的不动
     public static string Paragraphs(string t) {
         var o = new StringBuilder(); string last = null; bool gap = false;
@@ -259,7 +231,7 @@ class Engine {
             if (NoEyes(s)) { if (Link != null) Link(false, Blind + "。"); throw new UserError(Blind + "。"); }
         } else { var m = Msg("user", ReadAsk); m["images"] = new[] { pic }; s = await Chat(new List<object> { m }, stop, 0, Between(bmp.Width * bmp.Height / 250)).ConfigureAwait(false); } // 画面越大，字越多
         Cut = chopped;
-        s = Bare(s);
+        bool article = Lang(s) == "英文"; s = Md.Keep(s, article); if (article) s = Md.Heads(s); // 文章的标题、加粗留着；对话里的是模型乱加的
         if (s.Length == 0 || s.Trim('「', '」', '。', '.', ' ') == "NONE") throw new NoText("这块画面里没认出文字。按 F9 可以重新框。");
         return s;
     }
@@ -273,7 +245,50 @@ class Engine {
     /// again：用户嫌译得不对，丢掉上文，真的重新问一次
     public async Task<string> Translate(string src, bool remember, CancellationToken stop, bool again = false) {
         if (Chinese(src)) return Paragraphs(src); // 交给模型的话，它没东西可翻，就会聊起来
-        if (again) Forget(); int most = Between(src.Length); double heat = again ? 0.6 : 0; string[][] past;
+        if (again) Forget(); var parts = Md.Read(src);
+        if (!parts.Any(x => x is Sheet)) return await Prose(src, remember, stop, again).ConfigureAwait(false);
+        var o = new List<string>(); var text = new List<string>(); string[] about = null; // about：表格前面那段话和译文，帮模型认清领域
+        foreach (var x in parts.Concat(new object[] { null })) {
+            if (x is string) { text.Add((string)x); continue; }
+            string words = string.Join("\n", text).Trim(); text.Clear();
+            if (words.Length > 0) { about = new[] { words, Chinese(words) ? Paragraphs(words) : await Prose(words, false, stop, again).ConfigureAwait(false) }; o.Add(about[1]); }
+            if (x != null) o.Add((await Fill((Sheet)x, about, stop, again).ConfigureAwait(false)).ToString());
+        }
+        return string.Join("\n", o);
+    }
+
+    const string RoleCell = "你是表格的译者。用户每行发来一个格子，开头是编号。把每个格子翻译成简短、准确的简体中文：编号照抄，一行对一行，不合并、不漏行、不解释。人名、模型名、数据集名、缩写、数字、引用编号照抄原文，专业术语用该领域通行的中文说法。";
+    const string CellAsk = "1. Method\n2. Training data\n3. Smith et al. (2015) [12]\n4. ours, 3 epochs\n5. ResNet-50", CellEg = "1. 方法\n2. 训练数据\n3. Smith 等人 (2015) [12]\n4. 本文方法，3 轮\n5. ResNet-50";
+    static string Digits(string s) { return string.Join(" ", Regex.Matches(s.Normalize(NormalizationForm.FormKC), @"\d+").Cast<Match>().Select(m => m.Value).OrderBy(v => v, StringComparer.Ordinal)); }
+    /// 译好的格子：编号对得上、数字和原文一样、没有长篇大论，才收下。别的留原文
+    public static Dictionary<string, string> Accept(string[] cells, string answer) {
+        var o = new Dictionary<string, string>();
+        foreach (string raw in answer.Replace("\r", "").Split('\n')) {
+            var m = Regex.Match(raw, @"^\s*(\d{1,3})\s*[.、:：|]\s*(\S.*)$"); int n; if (!m.Success || !int.TryParse(m.Groups[1].Value, out n) || n < 1 || n > cells.Length) continue;
+            string src = cells[n - 1], t = Bare(m.Groups[2].Value); if (t.Length > 0 && t.Length <= src.Length * 3 + 20 && Digits(t) == Digits(src)) o[src] = t;
+        }
+        return o;
+    }
+    /// “某某 et al. (2014) [37]” 自己换成“等人”，交给模型会漏掉人名。不是这种的回空
+    public static string Cited(string c) { var m = Regex.Match(c, @"^([\p{L}&,.'’ -]+?),? e[tl] al\.?([\s()\[\]\d,;]*)$"); return m.Success ? (m.Groups[1].Value + " 等人 " + m.Groups[2].Value.Trim()).Trim() : ""; }
+    /// 表格：行列已经分好，只把格子里的字拿去翻，重复的只翻一次。纯数字、缩写不发
+    async Task<Sheet> Fill(Sheet t, string[] about, CancellationToken stop, bool again) {
+        var all = t.Rows.SelectMany(r => r).Select(Md.Soft).Distinct().ToArray(); bool ja = all.Any(c => Kana.IsMatch(c));
+        var done = all.Where(c => Cited(c).Length > 0).ToDictionary(c => c, Cited);
+        var todo = all.Where(c => !done.ContainsKey(c)).Where(c => Kana.IsMatch(c) || Hangul.IsMatch(c) || ja && Han.IsMatch(c) || !Han.IsMatch(c) && !Regex.IsMatch(c, @"@|://") && Regex.IsMatch(c, @"\p{Ll}{2}|\p{Lu}{5}")).ToArray();
+        for (int from = 0; from < todo.Length; from += 40) {
+            var some = todo.Skip(from).Take(40).ToArray(); var msgs = new List<object> { Msg("system", RoleCell), Msg("user", CellAsk), Msg("assistant", CellEg) };
+            if (about != null && about[0].Length < 600) { msgs.Add(Msg("user", about[0])); msgs.Add(Msg("assistant", about[1])); }
+            msgs.Add(Msg("user", string.Join("\n", some.Select((c, n) => n + 1 + ". " + c))));
+            string answer = await Ask(msgs, stop, again ? 0.6 : 0, Between(some.Sum(c => c.Length + 6) * 2)).ConfigureAwait(false); if (chopped) Cut = true;
+            foreach (var p in Accept(some, answer)) done[p.Key] = p.Value;
+        }
+        return t.Map(c => { string s = Md.Soft(c), to; return !done.TryGetValue(s, out to) ? c : Md.IsBold(c) ? "**" + to + "**" : to; });
+    }
+
+    /// 普通的文字
+    async Task<string> Prose(string src, bool remember, CancellationToken stop, bool again) {
+        int most = Between(src.Length); double heat = again ? 0.6 : 0; string[][] past;
         lock (history) past = history.ToArray(); bool cut;
         if (past.Length > 0 && past[past.Length - 1][0] == src) return past[past.Length - 1][1];
         string lang = Lang(src), role = Role(lang, src); var eg = Sample(lang, Named(src));
@@ -292,7 +307,10 @@ class Engine {
             string t2 = await Ask(new List<object> { Msg("system", role), Msg("user", "把下面的英文翻译成简体中文，只输出中文。原文没写具体比例的地方，就译成“一小部分”“几分之一”这类说法，不要写成具体的分数：\n" + src) }, stop, 0, most).ConfigureAwait(false);
             if (t2.Length > 0 && !Invented(src, t2) && !Untranslated(lang, src, t2) && !Excuse(src, t2) && (cut || !chopped)) { t = t2; cut = chopped; }
         }
-        t = Nameless(src, Paragraphs(Bare(t)));
+        t = Nameless(src, Paragraphs(Md.Keep(t, Md.Marked(src))));
+        if (Md.Read(t).Any(x => x is Sheet)) { // 原文没认成表，模型却自己拼了一张，数字会放错格子。改成一行对一行
+            var one = await Fill(new Sheet(src.Replace("\r", "").Split('\n').Where(x => x.Trim().Length > 0).Select(x => new[] { x.Trim() })), null, stop, again).ConfigureAwait(false); t = string.Join("\n", one.Rows.Select(r => r[0])); cut = Cut;
+        }
         bool open = false; t = Regex.Replace(t, "[\"“”]", m => (open = !open) ? "“" : "”"); // 模型偶尔把引号配错
         if (t.Length == 0) throw new UserError("没拿到译文，请再按一次 F8。");
         if (cut) Cut = true;
@@ -425,10 +443,38 @@ class Settings {
     public string GetKey() { try { return Lock.Length == 0 ? "" : Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(Lock), null, DataProtectionScope.CurrentUser)); } catch (Exception) { return ""; } }
     public string Game = ""; public float X, Y, Wide, High;
     public static string Path { get { return System.IO.Path.Combine(Application.StartupPath, "settings.json"); } }
+    [ScriptIgnore] public string Trouble = ""; // 设置文件读不出来时，要告诉用户的话
+    bool stuck; // 读不出来的文件还占着位置，没挪开之前不能存
     public static Settings Load() {
-        try { return new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(Path, Encoding.UTF8)) ?? new Settings(); } catch (Exception) { return new Settings(); }
+        if (!File.Exists(Path)) return new Settings();
+        try {
+            var s = new JavaScriptSerializer().Deserialize<Settings>(Text());
+            if (s == null || s.Url == null || s.Model == null || s.Lock == null || s.Game == null) throw new FormatException(); return s;
+        } catch (Exception) { // 不管是哪里坏了，都先把原来的留好，不然下次保存会把它盖掉
+            string kept = Aside(); var s = new Settings { stuck = kept == null };
+            s.Trouble = s.stuck ? "settings.json 读不出来，也挪不开，可能正被别的软件打开着。关掉那个软件，再退出截图翻译重新打开。原来的内容没有动。"
+                : "settings.json 读不出来，已经原样改名成 " + kept + "，里面的东西一样没少。\n\n要找回来：退出截图翻译，把它改好，名字改回 settings.json，再打开。也可以直接重新设置。"; return s;
+        }
     }
-    public void Save() { try { File.WriteAllText(Path, new JavaScriptSerializer().Serialize(this), new UTF8Encoding(false)); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+    /// 正好被别的软件占着，就等一下再读。编码不对也算读不出来
+    static string Text() { for (int i = 0; ; i++) try { return File.ReadAllText(Path, new UTF8Encoding(false, true)); } catch (IOException) { if (i == 4) throw; Thread.Sleep(100); } }
+    /// 读不出来的文件原样改个名字，返回新名字。改不了就是 null
+    static string Aside() {
+        string name = "settings-读不出来-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".json";
+        try { File.Move(Path, System.IO.Path.Combine(Application.StartupPath, name)); return name; } catch (IOException) { return null; } catch (UnauthorizedAccessException) { return null; }
+    }
+    /// 一行一项，只写和默认不同的，打开就能看懂
+    string Write() {
+        var js = new JavaScriptSerializer(); var plain = new Settings();
+        return "{\r\n" + string.Join(",\r\n", typeof(Settings).GetFields().Where(f => !f.IsStatic && !f.IsDefined(typeof(ScriptIgnoreAttribute), false) && !Equals(f.GetValue(this), f.GetValue(plain))).Select(f => "  " + js.Serialize(f.Name) + ": " + js.Serialize(f.GetValue(this)))) + "\r\n}\r\n";
+    }
+    public void Save() {
+        if (stuck && File.Exists(Path) && Aside() == null) return; stuck = false; string text = Write(), part = Path + ".part";
+        if (!Put(() => { File.WriteAllText(part, text, new UTF8Encoding(false)); if (File.Exists(Path)) File.Replace(part, Path, null); else File.Move(part, Path); })) // 写完整了才换上，中途断电也不会只剩半个
+            Put(() => File.WriteAllText(Path, text, new UTF8Encoding(false))); // 有的磁盘不让这样换，就直接写
+        Put(() => File.Delete(part));
+    }
+    static bool Put(Action write) { try { write(); return true; } catch (IOException) { return false; } catch (UnauthorizedAccessException) { return false; } }
 }
 
 /// 悬浮窗的底子：背景可以半透明而字不变淡；不抢游戏焦点；能拖
@@ -587,11 +633,13 @@ class Bubble : Floating {
     int Strip { get { return (int)(Em * 1.15f); } } // 顶上一条留给按钮，平时空着
     protected override Size Least { get { return new Size((int)(Em * 15.4f), (int)(Em * 3.4f)); } }
 
-    Font MakeFont(float k) { return new Font("Microsoft YaHei UI", Em * k, GraphicsUnit.Pixel); }
+    Font MakeFont(float k, bool bold = false) { return new Font("Microsoft YaHei UI", Em * k, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel); }
     static readonly Bitmap Scratch = new Bitmap(1, 1);
-    float Tall(float k, int width) {
-        using (var g = Graphics.FromImage(Scratch)) using (var f = MakeFont(k)) { g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias; return g.MeasureString(Words + "\u200b", f, Math.Max(20, width - Pad * 2), Format).Height + 2; }
+    List<Block> page; string paged; List<Block> Page { get { if (page == null || paged != Words) page = Md.Blocks(paged = Words); return page; } } // 译文分好的块，字没变就不重分
+    float Measure(float k, Func<Graphics, Font, Font, float> how) {
+        using (var g = Graphics.FromImage(Scratch)) using (var f = MakeFont(k)) using (var b = MakeFont(k, true)) { g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias; return how(g, f, b); }
     }
+    float Tall(float k, int width) { return Measure(k, (g, f, b) => Paper.Flow(g, Page, new RectangleF(0, 0, Math.Max(20, width - Pad * 2), 99999), f, b, Format, null, Color.Empty)) + 2; }
     /// 译文长到整个屏幕高都放不下时，临时加宽，免得最后几行看不见
     int Widen(int w, Rectangle scr) {
         int most = (int)(scr.Width - Em * 2);
@@ -608,7 +656,9 @@ class Bubble : Floating {
             if (need > r.Height) r.Height = need;
             Area = Inside(r, scr); return;
         }
-        int w = (int)Math.Min(scr.Width - Em * 2, Math.Max(Em * 22, Math.Min(box.Width, Em * 44))); w = Widen(w, scr);
+        int w = (int)Math.Min(scr.Width - Em * 2, Math.Max(Em * 22, Math.Min(box.Width, Em * 44)));
+        if (Page.Any(p => p.Table != null)) w = (int)Math.Min(scr.Width - Em * 2, Math.Max(w, Measure(Look.Font, (g, f, b) => Paper.Wide(g, Page, f, b, Format)) + Pad * 2 + 4)); // 表格尽量不折行
+        w = Widen(w, scr);
         int h = (int)Math.Max(Tall(Look.Font, w), Em * Look.Font * 2.7f) + Strip + Pad;
         Area = Inside(Place(box, new Size(w, h), scr, (int)(Em * (Look.Outline ? 1.7f : 0.4f))), scr); // 有框线时让开一点，别压住它的把手
     }
@@ -667,10 +717,10 @@ class Bubble : Floating {
             var room = new RectangleF(Pad, Strip, bmp.Width - Pad * 2, bmp.Height - Strip - Pad * 0.4f);
             float k = Look.Font;
             while (k > Look.Font * 0.7f && Tall(k, bmp.Width) > room.Height) k -= Look.Font * 0.05f;
-            using (var f = MakeFont(k)) {
+            using (var f = MakeFont(k)) using (var b = MakeFont(k, true)) {
                 if (Look.Alpha < 70) using (var br = new SolidBrush(Color.FromArgb(170, halo))) // 背景淡的时候描个边，免得看不清
-                    foreach (var o in new[] { new PointF(-1.5f, 0), new PointF(1.5f, 0), new PointF(0, -1.5f), new PointF(0, 1.5f), new PointF(1.1f, 1.1f), new PointF(-1.1f, -1.1f) }) g.DrawString(Words, f, br, new RectangleF(room.X + o.X, room.Y + o.Y, room.Width, room.Height), Format);
-                using (var br = new SolidBrush(Color.FromArgb(Dim ? 150 : 255, ink))) g.DrawString(Words, f, br, room, Format);
+                    foreach (var o in new[] { new PointF(-1.5f, 0), new PointF(1.5f, 0), new PointF(0, -1.5f), new PointF(0, 1.5f), new PointF(1.1f, 1.1f), new PointF(-1.1f, -1.1f) }) Paper.Flow(g, Page, new RectangleF(room.X + o.X, room.Y + o.Y, room.Width, room.Height), f, b, Format, br, Color.Empty);
+                using (var br = new SolidBrush(Color.FromArgb(Dim ? 150 : 255, ink))) Paper.Flow(g, Page, room, f, b, Format, br, ink);
             }
             if (hover) {
                 var r = Buttons(); var t = Labels;
@@ -970,7 +1020,7 @@ class App : Form {
     void Mood() { if (!ball.IsDisposed) ball.Mood(since >= 0, set.Auto, bad); }
     public Action<string> Clip = t => Clipboard.SetDataObject(t, true, 5, 60); // 自测时换掉，不动真剪贴板
     public bool Copy(bool chinese) {
-        string t = chinese ? said.Replace(Engine.More, "") : shown; if (t.Length == 0) return false;
+        string t = Engine.Bare(chinese ? said.Replace(Engine.More, "") : shown, "\t"); if (t.Length == 0) return false;
         try { Clip(t.Replace("\r", "").Replace("\n", "\r\n")); return true; } catch (System.Runtime.InteropServices.ExternalException) { return false; } // 剪贴板正被别的软件占着
     }
     public void SetOutline(bool on) { set.Outline = on; Restyle(false); if (desk.Visible) desk.Fill(); }
@@ -1181,7 +1231,8 @@ static class Program {
         Prepare(); bool first;
         using (var one = new Mutex(true, "Local\\VnTranslateQwen", out first)) {
             if (!first) { MessageBox.Show("截图翻译已经开着了，点右下角的图标可以打开设置。", "截图翻译"); return; }
-            using (var app = new App(Settings.Load())) { app.Start(true); Application.Run(); }
+            var set = Settings.Load(); if (set.Trouble.Length > 0) MessageBox.Show(set.Trouble, "截图翻译");
+            using (var app = new App(set)) { app.Start(true); Application.Run(); }
         }
     }
 }

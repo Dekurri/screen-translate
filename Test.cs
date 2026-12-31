@@ -1,4 +1,4 @@
-// 自测，不进正式程序。line：框线和右键菜单，不截屏；ball：小圆球和自动翻译开关，画面和接口都是假的；text：译文的星号、表格、分段、分数，长译文放不放得下；long：一整页英文和一张表，要开 Ollama；offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
+// 自测，不进正式程序。line：框线和右键菜单，不截屏；ball：小圆球和自动翻译开关，画面和接口都是假的；text：译文的星号、表格、分段、分数，长译文放不放得下；long：一整页英文和一张表，要开 Ollama；look：表格、标题、加粗画出来对不对，坏掉的设置文件留没留住；table：认 test\tables 里的表格图并翻译，每张图旁边放同名 .txt 写好正确的行列，画出来的存成 table-图名.png，要开 Ollama；offline：只算不上屏；lang：认 test 里的图并翻译（要开 Ollama）；live：弹一个假游戏窗口，走一遍真实流程，只截这个窗口；web：同 live，但关掉本机 Qwen，认字和翻译都走假的在线接口
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Drawing2D; using System.Drawing.Imaging; using System.IO; using System.Linq; using System.Text; using System.Text.RegularExpressions; using System.Threading; using System.Windows.Forms;
 
 static class Scene {
@@ -41,7 +41,7 @@ static class TestMain {
     static string Plain(string t) { return Regex.Replace(t.Normalize(NormalizationForm.FormKC), @"[\s「」]", ""); }
     [STAThread] static int Main(string[] a) {
         Program.Prepare(); string dir = Application.StartupPath;
-        try { if (a[0] == "live") Live(dir, false); else if (a[0] == "web") Live(dir, true); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else if (a[0] == "line") Line(dir); else if (a[0] == "ball") Balls(dir); else if (a[0] == "text") Words(); else if (a[0] == "long") Page(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
+        try { if (a[0] == "live") Live(dir, false); else if (a[0] == "web") Live(dir, true); else if (a[0] == "lang") Lang(dir); else if (a[0] == "api") Api(dir); else if (a[0] == "line") Line(dir); else if (a[0] == "ball") Balls(dir); else if (a[0] == "text") Words(); else if (a[0] == "long") Page(dir); else if (a[0] == "look") Layout(dir); else if (a[0] == "table") Tables(dir); else Offline(dir); } catch (Exception e) { Check("没有意外出错 " + e, false); }
         File.WriteAllText(Path.Combine(dir, a[0] + ".txt"), log.ToString(), new UTF8Encoding(false)); return bad;
     }
     static void Offline(string dir) {
@@ -223,15 +223,75 @@ static class TestMain {
         Check("原文真有分数时不误伤", !Engine.Invented("Less than 1/4 the cost.", "成本不到四分之一。") && !Engine.Invented("About 25% of them left.", "约四分之一的人走了。") && !Engine.Invented("Two-thirds of them, and half of us.", "他们的三分之二，我们的二分之一。") && !Engine.Invented("ten percent", "百分之十"));
         Check("“一小部分”“几分之一”不算编", !Engine.Invented(few, "成本只是一小部分。") && !Engine.Invented(few, "成本只有几分之一。"));
     }
-    /// 画一张论文里那样的表，看译文里数字对不对得上、有没有竖线
+    /// 里面有一张行列都对得上的表，数字一个不差，字最多错一个。译文只比数字
+    static bool Same(string t, string[] rows, bool numbers) {
+        Func<string, string> key = c => { c = Regex.Replace(Engine.Bare(c).Normalize(NormalizationForm.FormKC), @"\s", ""); return numbers ? string.Join(" ", Regex.Matches(c, @"\d+").Cast<Match>().Select(m => m.Value)) : c; };
+        var want = rows.Select(r => r.Split('|').Select(key).ToArray()).ToArray(); var got = Md.Read(t).OfType<Sheet>().FirstOrDefault(); if (got == null) { log.AppendLine("  没有表"); return want.Length == 0; } if (want.Length == 0) { log.AppendLine("  本来没有表"); return false; }
+        if (got.Rows.Count != want.Length || got.Cols != want[0].Length) { log.AppendLine("  行列不对：" + got.Rows.Count + " 行 " + got.Cols + " 列"); return false; }
+        bool ok = true; for (int i = 0; i < want.Length; i++) for (int c = 0; c < got.Cols; c++) if (numbers ? key(got.Rows[i][c]) != want[i][c] : Gap(key(got.Rows[i][c]), want[i][c]) > 1 || Regex.Replace(key(got.Rows[i][c]), @"\D", "") != Regex.Replace(want[i][c], @"\D", "")) { ok = false; log.AppendLine("  第 " + (i + 1) + " 行第 " + (c + 1) + " 列是“" + got.Rows[i][c] + "”，应该是“" + rows[i].Split('|')[c] + "”"); } return ok;
+    }
+    static void Draw(string words, string file, int alpha = 88) { using (var v = new Bubble(new Settings { Alpha = alpha }) { Words = words }) { v.Fit(new Rectangle(40, 700, 700, 300), new Rectangle(0, 0, 2560, 1440)); using (var d = v.Draw()) using (var o = new Bitmap(d.Width + 40, d.Height + 40)) using (var g = Graphics.FromImage(o)) { g.Clear(Color.FromArgb(90, 110, 100)); g.DrawImage(d, 20, 20); o.Save(file); } } }
+    /// 真的认表格图、翻译，再画出来看
+    static void Tables(string dir) {
+        int n = 0;
+        foreach (string f in Directory.GetFiles(Path.Combine(dir, "test", "tables"), "*.png").OrderBy(x => x)) {
+            string right = Path.ChangeExtension(f, ".txt"); var rows = !File.Exists(right) ? null : File.ReadAllText(right).Replace("\r", "").Trim().Split('\n').Where(x => x.Contains("|")).ToArray(); // 没写答案的，只画出来给人看
+            var e = new Engine(new Settings()); var w = System.Diagnostics.Stopwatch.StartNew(); string name = Path.GetFileNameWithoutExtension(f), s, t; n++;
+            using (var b = Shot.Fit(new Bitmap(f), true)) s = e.Read(b, CancellationToken.None).Result; long ms = w.ElapsedMilliseconds; t = e.Translate(s, false, CancellationToken.None).Result;
+            if (rows != null) { Check(name + " 认字的行列 " + rows.Length + " 行，" + ms + "ms", Same(s, rows, false)); Check(name + " 译文的数字，一共 " + w.ElapsedMilliseconds + "ms", Same(t, rows, true)); }
+            log.AppendLine("[" + name + " 认字]\n" + s + "\n[译文]\n" + t + "\n");
+            Draw(t, Path.Combine(dir, "table-" + name + ".png"));
+        }
+        Check("认了 " + n + " 张", n > 0);
+    }
+    static void Layout(string dir) {
+        const string four = "表 4：结果\n| 解析器 | 训练 | **WSJ 23 F1** |\n|---|---|---|\n| Vinyals & Kaiser 等 (2014) [37] | 仅 WSJ | 88.3 |\n| Transformer（4 层） | 半监督 | **92.7** |\n\n正文**重点**在这里。";
+        var got = Md.Blocks(four); Check("分成三块：一段字、一张表、一段字", got.Count == 3 && got[0].Text == "表 4：结果" && got[1].Table.Rows.Count == 3 && got[1].Table.Cols == 3 && got[2].Text == "正文重点在这里。" && got[2].Bold.Length == 1 && got[2].Bold[0].First == 2 && got[2].Bold[0].Length == 2);
+        got = Md.Blocks("# 开始使用\n先充电。\n# 清洁\n- 取出\n- 冲洗"); Check("标题单独一块", got.Count == 4 && got[0].Head && got[0].Text == "开始使用" && !got[1].Head && got[3].Text == "- 取出\n- 冲洗");
+        foreach (string x in new[] { "“……你终于来了。”\n他抬起头。\n\n雨停了。", "|x| + |y| 不小于 |x + y|", "开始 | 读取 | 退出", "2**3**4 等于多少", "#1 房间", "" }) { got = Md.Blocks(x); Check("普通的字只有一块，一个字不动 " + x.Replace("\n", "/"), got.Count == 1 && got[0].Text == x && got[0].Bold.Length == 0 && !got[0].Head); }
+        Check("统一写法", Md.Keep("### **6 结果**\n甲 | 乙\n:-- | --:\n1 | 2", true) == "# 6 结果\n| 甲 | 乙 |\n|---|---|\n| 1 | 2 |"); Check("对话里的加粗去掉，表格留着", Md.Keep("**你好**\n| 甲 | 乙 |\n|---|---|\n| **1** | 2 |", false) == "你好\n| 甲 | 乙 |\n|---|---|\n| 1 | 2 |");
+        Check("再整理一遍也不变", Md.Keep(Md.Keep(four, true), true) == Md.Keep(four, true)); Check("标题粘在表头前面，分得开", Md.Keep("表 1：速度 | 名称 | 分数 |\n|---|---|\n| 甲 | 2 |", true) == "表 1：速度\n| 名称 | 分数 |\n|---|---|\n| 甲 | 2 |");
+        string para = string.Concat(Enumerable.Repeat("This is a fairly long sentence. ", 4)).Trim();
+        Check("文章里单独一行的短句是标题", Md.Heads("Getting started\n\n" + para + "\n\n6.1 Machine Translation\n\n" + para) == "# Getting started\n\n" + para + "\n\n# 6.1 Machine Translation\n\n" + para); foreach (string x in new[] { "Claire\n\n" + para, "Save and quit\n\nLoad", "He left.\n\n" + para + "\n\n" + para, "1. First\n\n" + para + "\n\n" + para }) Check("不当成标题 " + x.Substring(0, 8), Md.Heads(x) == x);
+        Check("用制表符隔开的也是表，只有一行的不算", Md.Read("前面\n甲\t乙\n1\t2\n后面").OfType<Sheet>().Single().ToString() == "| 甲 | 乙 |\n|---|---|\n| 1 | 2 |" && Md.Blocks("开始\t读取\n退出").Single().Text == "开始\t读取\n退出"); Check("复制表格，格子之间是制表符，空格子也占位", Engine.Bare("| | 甲 |\n|---|---|\n| 一 | |\n| 二 | 3 |", "\t") == "甲\n一\t\n二\t3" || Engine.Bare("前面\n| 名 | 甲 | 乙 |\n|---|---|---|\n| 一 | | 3 |", "\t") == "前面\n名\t甲\t乙\n一\t\t3");
+        var cells = new[] { "Training", "WSJ only", "3 layers", "Setup", "Petrov et al. (2006) [29]" }; var put = Engine.Accept(cells, "1. 训练\n2、仅 WSJ\n3. 四层\n4. " + new string('字', 60) + "\n5. Petrov 等人 (2006) [29]\n9. 多余的\n这是说明");
+        foreach (var x in new[] { "$P_{drop} = 0.1$|P_drop = 0.1", "$O(n^2 \\cdot d)$|O(n² · d)", "$O(\\log_k(n))$|O(log_k(n))", "$O(1)$|O(1)", "2.3 \\cdot 10^{19}|2.3 · 10¹⁹", "3.3·10^-18|3.3·10⁻¹⁸", "\\epsilon_{ls}|ε_ls", "$\\times 10^6$|× 10⁶", "$\\frac{1}{\\sqrt{d_k}}$|1/√(d_k)", "$4.99 到 $9.99|$4.99 到 $9.99", "$5 or $6 a day|$5 or $6 a day", "C:\\log\\in.txt|C:\\log\\in.txt", "(^_^)|(^_^)", "a_b 和 x^y|a_b 和 x^y" }) { var q = x.Split('|'); string got2 = Engine.Bare(q[0]); Check("公式写成平常的字 " + q[0] + " -> " + got2, got2 == q[1]); }
+        Check("引用里的人名一个不漏", Engine.Cited("Vinyals & Kaiser el al. (2014) [37]") == "Vinyals & Kaiser 等人 (2014) [37]" && Engine.Cited("Smith et al.") == "Smith 等人" && Engine.Cited("Smith et al. (2015) without tuning") == "" && Engine.Cited("Training") == "");
+        Check("列表用圆点", Md.Keep("* 取出\n  * 冲洗\n*sigh*", true) == "• 取出\n  • 冲洗\n*sigh*" && Md.Keep("* 取出", false) == "* 取出");
+        Check("译好的格子：数字不对的、太长的、多出来的都不要", put.Count == 3 && put["Training"] == "训练" && put["WSJ only"] == "仅 WSJ" && put["Petrov et al. (2006) [29]"] == "Petrov 等人 (2006) [29]");
+        // 没有格式的译文，画出来要和直接写字一个点都不差
+        using (var how = new StringFormat(StringFormat.GenericTypographic)) using (var f = new Font("Microsoft YaHei UI", 26, GraphicsUnit.Pixel)) using (var fat = new Font(f, FontStyle.Bold)) using (var one = new Bitmap(600, 300)) using (var two = new Bitmap(600, 300)) {
+            const string say = "“……你终于来了。” 他抬起头，雨水顺着脸颊滑落。\n远处传来钟声，谁也没有说话。\n\n第二段。"; var room = new RectangleF(20, 20, 560, 270); float tall;
+            using (var g = Graphics.FromImage(one)) { g.Clear(Color.White); g.DrawString(say, f, Brushes.Black, room, how); tall = g.MeasureString(say + "\u200b", f, 560, how).Height; }
+            using (var g = Graphics.FromImage(two)) { g.Clear(Color.White); float h = Paper.Flow(g, Md.Blocks(say), room, f, fat, how, Brushes.Black, Color.Black); Check("普通译文的高度没变 " + h + " " + tall, h == tall); }
+            int off = 0, dark = 0; for (int y = 0; y < 300; y++) for (int x = 0; x < 600; x++) { if (one.GetPixel(x, y) != two.GetPixel(x, y)) off++; if (one.GetPixel(x, y).R < 128) dark++; } Check("普通译文画出来和以前一个点都不差，字有 " + dark + " 个点", off == 0 && dark > 1000);
+            using (var g = Graphics.FromImage(two)) { // 列要对得齐：每列的字都从同一条竖线开始，数字在同一条竖线结束
+                g.Clear(Color.White); var page = Md.Blocks("| 名称 | 说明 | 分数 |\n|---|---|---|\n| 甲 | 很长很长的一段说明文字 | 9.5 |\n| 乙乙乙乙 | 短 | 100.25 |"); float h = Paper.Flow(g, page, room, f, fat, how, Brushes.Black, Color.Empty), m = Paper.Flow(g, page, room, f, fat, how, null, Color.Empty); Check("量出来和画出来一样高 " + h, h == m && h > 100);
+                Func<int, int, int[]> edge = (row, dir2) => { int top = 20 + (int)(h / 3 * row), end = 20 + (int)(h / 3 * (row + 1)); var ink = Enumerable.Range(0, 600).Where(x => Enumerable.Range(top, end - top).Any(y => two.GetPixel(x, y).R < 140)).ToArray(); return ink.Where((x, i) => i == 0 || i == ink.Length - 1 || (dir2 > 0 ? x - ink[i - 1] : ink[i + 1] - x) > 20).ToArray(); };
+                var a = edge(1, 1); var b = edge(2, 1); Check("三列对得齐 " + string.Join(",", a) + " / " + string.Join(",", b), a.Length == 4 && b.Length == 4 && Math.Abs(a[0] - b[0]) < 6 && Math.Abs(a[1] - b[1]) < 6 && Math.Abs(a[3] - b[3]) < 6); }
+        }
+        foreach (var scr in new[] { new Rectangle(0, 0, 1920, 1080), new Rectangle(0, 0, 2560, 1440) }) foreach (bool moved in new[] { false, true }) using (var v = new Bubble(new Settings { Moved = moved, W = 420, H = 100 }) { Words = string.Join("\n", new[] { "| 解析器 | 训练 | 分数 |", "|---|---|---|" }.Concat(Enumerable.Range(1, 14).Select(i => "| 某某某 等 (2006) [" + i + "] 的方法 | 仅用新闻，判别式训练 | 9" + i % 10 + ".4 |"))) }) { v.Fit(new Rectangle(100, 500, 500, 300), scr); int w = v.Area.Width, h = v.Area.Height; Check("表格放得下 " + scr.Width + (moved ? " 调过大小 " : " 默认 ") + v.Area, scr.Contains(v.Area) && h < scr.Height * 0.95 && (moved || w > 420)); }
+        Draw("表 4：我们的模型在句法分析上也表现很好（结果来自 WSJ 第 23 节）\n| 解析器 | 训练 | WSJ 23 F1 |\n|---|---|---|\n| Vinyals & Kaiser 等 (2014) [37] | 仅 WSJ，判别式 | 88.3 |\n| Petrov 等 (2006) [29] | 仅 WSJ，判别式 | 90.4 |\n| Transformer（4 层） | 仅 WSJ，判别式 | **91.3** |\n| Transformer（4 层） | 半监督 | 92.7 |\n\n# 6.1 机器翻译\n结果说明，**我们的模型**不用专门调整，也能做得很好。", Path.Combine(dir, "look.png")); Draw("| 模型 | BLEU | | 训练成本（浮点运算次数） | |\n|---|---|---|---|---|\n| | 英德 | 英法 | 英德 | 英法 |\n| ByteNet [18] | 23.75 | | | |\n| GNMT + RL [38] | 24.6 | 39.92 | 2.3·10¹⁹ | 1.4·10²⁰ |\n| Transformer（大模型） | **28.4** | **41.8** | 2.3·10¹⁹ | |", Path.Combine(dir, "look-two.png")); Draw("| 设置 | 默认 | 作用 |\n|---|---|---|\n| 阴影质量 | 高 | 阴影更清楚，但会变慢 |\n| 帧数上限 | 60 | 防止画面撕裂 |", Path.Combine(dir, "look-clear.png"), 20);
+        Broken();
+    }
+    /// 设置文件坏了：原来的要留着，要告诉用户，之后还能照常存
+    static void Broken() {
+        string home = Application.StartupPath; if (File.Exists(Settings.Path)) { Check("旁边已经有设置文件，不敢动它", false); return; } Func<string[]> kept = () => Directory.GetFiles(home, "settings-*.json"); foreach (string f in kept()) File.Delete(f);
+        foreach (var bad in new[] { Encoding.UTF8.GetBytes("{\"Url\":\"https://a.b/v1\",\"Lock\":\"QUJD\",,}"), new byte[0], Encoding.Unicode.GetBytes("{\"Font\":1.4}"), Encoding.UTF8.GetBytes("{\"Url\":null}"), new byte[] { 0x7b, 0x22, 0xff, 0xfe, 0x22, 0x7d } }) {
+            File.WriteAllBytes(Settings.Path, bad); var s = Settings.Load(); s.Auto = false; s.Save(); var old = kept(); Check("坏掉的设置文件留着，一个字节不差 " + bad.Length, old.Length == 1 && File.ReadAllBytes(old[0]).SequenceEqual(bad)); Told(s); Check("之后照常能存", !Settings.Load().Auto && kept().Length == 1); foreach (string f in kept()) File.Delete(f); File.Delete(Settings.Path); }
+        File.WriteAllText(Settings.Path, "{,}"); using (File.Open(Settings.Path, FileMode.Open, FileAccess.Read, FileShare.Read)) { var s = Settings.Load(); Told(s); s.Auto = true; s.Save(); Check("坏文件被别的软件占着，挪不开就不存，不盖掉它", File.ReadAllText(Settings.Path) == "{,}" && kept().Length == 0); } File.Delete(Settings.Path);
+        { var s = new Settings { Font = 1.3f, Url = "https://a.b/v1", Moved = true, Dx = -5, Game = "某个\"游戏\"" }; s.SetKey("test-key-123"); s.Save(); string t = File.ReadAllText(Settings.Path); var b = Settings.Load(); Check("一行一项，只写改过的\n" + t, t.StartsWith("{\r\n") && t.Contains("\r\n  \"Font\": 1.3,\r\n") && !t.Contains("Alpha") && !t.Contains("Trouble") && !t.Contains("test-key") && t.Split('\n').Length == 9); Check("读得回来，没有多余的文件", b.Font == 1.3f && b.Url == s.Url && b.Moved && b.Dx == -5 && b.Game == s.Game && b.GetKey() == "test-key-123" && !File.Exists(Settings.Path + ".part") && b.Trouble == ""); }
+        File.WriteAllText(Settings.Path, "{\"Alpha\":50,\"Font\":1.2,\"以后才有的\":3}"); { var b = Settings.Load(); Check("旧版的写法、不认识的项也读得了", b.Alpha == 50 && b.Font == 1.2f && kept().Length == 0); } File.Delete(Settings.Path); Check("没有设置文件是正常的，不吭声", Settings.Load().Trouble == "");
+    }
+    static void Told(Settings s) { Check("告诉了用户", s.Trouble.Contains("settings.json")); }
+    /// 画一张论文里那样的表，看行列和数字对不对得上
     static void Table(Engine e, string dir) {
         var rows = new[] { "Parser|Training|Score", "Old Harbour (2006) [29]|news only, discriminative|90.4", "North Shore (2013) [40]|news only, discriminative|90.7", "Our model (4 layers)|news only, discriminative|91.3", "Old Harbour (2009) [14]|semi-supervised|91.8", "Our model (4 layers)|semi-supervised|92.7", "Lighthouse (2015) [23]|multi-task|93.0", "Boathouse (2016) [8]|generative|93.3" };
         using (var b = new Bitmap(720, 330, PixelFormat.Format24bppRgb)) {
             using (var g = Graphics.FromImage(b)) using (var f = new Font("Times New Roman", 16, GraphicsUnit.Pixel)) { g.Clear(Color.White); g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias; g.DrawString("Table 4: Our model also works well on sentence parsing", f, Brushes.Black, 150, 10); int y = 40; g.DrawLine(Pens.Black, 100, y, 620, y);
                 foreach (string r in rows) { var c = r.Split('|'); g.DrawString(c[0], f, Brushes.Black, 110, y + 5); g.DrawString(c[1], f, Brushes.Black, 330, y + 5); g.DrawString(c[2], f, Brushes.Black, 560, y + 5); y += 26; if (r == rows[0]) g.DrawLine(Pens.Black, 100, y, 620, y); } g.DrawLine(Pens.Black, 100, y, 620, y);
                 g.DrawString("The results show that our model performs well without any special tuning. It was trained on 40K sentences.", f, Brushes.Black, new RectangleF(40, y + 15, 640, 60)); }
-            b.Save(Path.Combine(dir, "table.png")); e.Forget(); string s = e.Read(b, CancellationToken.None).Result, t = e.Translate(s, false, CancellationToken.None).Result; int at = 0; bool order = true; foreach (string r in rows.Skip(1)) { int k = t.IndexOf(r.Split('|')[2], at); if (k < 0) order = false; else at = k; }
-            Check("表格：数字都在、顺序对、没有竖线和横线", order && !s.Contains("|") && !t.Contains("|") && !t.Contains("---")); log.AppendLine("[认字]\n" + s + "\n[译文]\n" + t);
+            b.Save(Path.Combine(dir, "table.png")); e.Forget(); string s = e.Read(b, CancellationToken.None).Result, t = e.Translate(s, false, CancellationToken.None).Result; Check("表格：认字和译文都是八行三列，数字一格不差", Same(s, rows, false) && Same(t, rows, true)); log.AppendLine("[认字]\n" + s + "\n[译文]\n" + t);
         }
     }
     static void Page(string dir) {
@@ -304,9 +364,11 @@ static class TestMain {
         queue.Enqueue("你去哪儿？"); t = e.Translate(say, true, CancellationToken.None, true).Result; Check("点重新翻译会真的再问一次，不带旧译文", calls == 4 && t == "你去哪儿？" && !body.Contains("你要去哪里"));
         queue.Enqueue(odd); queue.Enqueue(odd); string mm = ""; try { t = e.Translate("Come back here.", true, CancellationToken.None).Result; } catch (AggregateException x) { mm = x.InnerException.Message; } Check("两次都不对就直说：" + mm, mm.Contains("没翻出来") && calls == 6);
         queue.Enqueue("回来。"); t = e.Translate("Come back now.", true, CancellationToken.None).Result; Check("怪话没有被记住", t == "回来。" && !body.Contains("被要求"));
-        const string cheap = "It runs at a fraction of the cost."; e.Forget(); calls = 0; queue.Enqueue("成本只有四分之一。"); queue.Enqueue("成本只是**一小部分**。"); t = e.Translate(cheap, false, CancellationToken.None).Result; Check("编了分数会自动重问一次，星号也去掉 " + t, t == "成本只是一小部分。" && calls == 2 && body.Contains(cheap));
+        const string cheap = "It runs at a fraction of the cost."; e.Forget(); calls = 0; queue.Enqueue("成本只有四分之一。"); queue.Enqueue("成本只是**一小部分**。"); t = e.Translate(cheap, false, CancellationToken.None).Result; Check("原文没有加粗，译文里的星号是模型乱加的，去掉；编了分数会自动重问一次，星号也去掉 " + t, t == "成本只是一小部分。" && calls == 2 && body.Contains(cheap));
         calls = 0; queue.Enqueue("成本只有四分之一。"); queue.Enqueue("成本只有五分之一。"); t = e.Translate(cheap, false, CancellationToken.None).Result; Check("重问还是不对，就用第一次的，不会没完没了", t == "成本只有四分之一。" && calls == 2);
-        calls = 0; queue.Enqueue("成本不到四分之一。"); t = e.Translate("Less than 1/4 the cost.", false, CancellationToken.None).Result; Check("原文真有分数，不多问", calls == 1 && t == "成本不到四分之一。");
+        calls = 0; queue.Enqueue("成本不到四分之一。"); t = e.Translate("Less than 1/4 the cost.", false, CancellationToken.None).Result; 
+        Check("原文真有分数，不多问", calls == 1 && t == "成本不到四分之一。");
+        queue.Enqueue("| 甲 | 乙 |\\n|---|---|\\n| 12 | 5 |"); queue.Enqueue("1. 速度\\n2. 重量 5 千克"); e.Forget(); t = e.Translate("Speed\n12\nWeight 5 kg", false, CancellationToken.None).Result; Check("模型自己拼的表不要，改成一行对一行 " + t.Replace("\n", "/"), t == "速度\n12\n重量 5 千克");
         code = 401; string m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("Key 不对会说清楚：" + m, m.Contains("Key"));
         s.Url = "http://example.com/v1"; m = ""; try { t = e.Translate("別の文", false, CancellationToken.None).Result; } catch (AggregateException x) { m = x.InnerException.Message; } Check("不加密的地址不发：" + m, m.Contains("https"));
         // 在线认字：把本机 Qwen 指到不存在的地址，碰一下就会报错
@@ -317,7 +379,7 @@ static class TestMain {
             s.LocalRead = false; queue.Enqueue("「……誰だ、お前は」"); z = read(pic); var sent = Regex.Match(body.Replace("\\/", "/"), "\"image_url\":\\{\"url\":\"data:image/png;base64,([^\"]+)\"");
             bool same = false; if (sent.Success) using (var ms = new MemoryStream(Convert.FromBase64String(sent.Groups[1].Value))) using (var got = new Bitmap(ms)) same = got.Size == pic.Size && got.GetPixel(120, 40) == pic.GetPixel(120, 40);
             Check("在线认字：发的就是框住的那块图，不碰 Ollama", z == "「……誰だ、お前は」" && calls == 1 && same);
-            queue.Enqueue("**6 Results**\\n**6.1 Machine Translation**"); z = read(pic); Check("认字带出来的星号也去掉", z == "6 Results\n6.1 Machine Translation"); queue.Enqueue("NONE"); z = read(pic); Check("没字的图 " + z, z.StartsWith("NoText"));
+            queue.Enqueue("**6 Results**\\n**6.1 Machine Translation**"); z = read(pic); Check("文章里的加粗留着", z == "**6 Results**\n**6.1 Machine Translation**"); queue.Enqueue("# 花子\n「**もう**、遅いよ」"); z = read(pic); Check("日文对话带出来的星号去掉", z == "花子\n「もう、遅いよ」"); queue.Enqueue("NONE"); z = read(pic); Check("没字的图 " + z, z.StartsWith("NoText"));
             queue.Enqueue("抱歉，我无法查看图片。"); z = read(pic); Check("模型看不了图会说清楚 " + z, z.Contains("看不了图")); Check("正常台词不误伤", !Engine.NoEyes("I don't see him anywhere.") && !Engine.NoEyes("この画像は誰が撮ったの？"));
             code = 400; reply = "{\"error\":{\"message\":\"image not supported\"}}"; calls = 0; z = read(pic); Check("接口不收图 " + z, z.Contains("看不了图") && z.Contains("not supported") && calls == 1); reply = null;
             e.Quiet = u => true; fussy = true; code = 200; calls = 0; queue.Enqueue("あ"); z = read(pic); int once = calls; queue.Enqueue("い"); string z2 = read(pic); Check("看图不许关“思考”时，自动去掉再发，下次直接发对", z == "あ" && once == 2 && z2 == "い" && calls == 3); fussy = false; e.Quiet = Engine.NoThink;
@@ -346,6 +408,7 @@ static class TestMain {
         using (var app = new App(new Settings())) { var d = app.desk; d.Tell("本机 Qwen 已就绪"); d.StartPosition = FormStartPosition.Manual; d.Location = new Point(-4000, -4000); d.Show(); Application.DoEvents();
             using (var o = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(o, new Rectangle(Point.Empty, d.Size)); o.Save(Path.Combine(dir, "desk.png")); } Check("设置窗口能打开 " + d.Size, true);
             using (var o = new Bitmap(420, 120)) using (var g = Graphics.FromImage(o)) { g.Clear(Color.FromArgb(70, 90, 80)); int x = 10; foreach (int n in new[] { 16, 20, 24, 32, 48 }) using (var ic = App.SmallIcon(n)) { Check("图标尺寸 " + n, ic.Width == n); g.DrawIcon(ic, x, 10); x += n + 12; } app.ball.Area = new Rectangle(0, 0, 65, 65); using (var bb = app.ball.Draw()) g.DrawImage(bb, 260, 10); o.Save(Path.Combine(dir, "icons.png")); } }
+        File.Delete(Settings.Path);
     }
     static void Live(string dir, bool web) {
         var clock = System.Diagnostics.Stopwatch.StartNew(); var use = new Settings(); FakeGame seen = null; int pics = 0; var trace = new StringBuilder();

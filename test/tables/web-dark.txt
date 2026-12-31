@@ -1,0 +1,5 @@
+Setting|Default value|What it does
+Shadow quality|High|Makes shadows sharper but slower
+Frame limit|60|Stops the picture from tearing
+Field of view|90|How wide the camera can see
+Motion blur|Off|Blurs fast movement
