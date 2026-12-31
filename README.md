@@ -7,7 +7,7 @@
 1. 在 [Releases](https://github.com/Dekurri/screen-translate/releases) 下载 `screen-translate.zip`，解压到一个普通文件夹，双击 `screen-translate.exe`。弹出“已保护你的电脑”时，点“更多信息”→“仍要运行”，因为程序没有买签名证书。
 2. 在设置窗口里选一种方式：
    - **在线**：选“在线大模型 API”，填接口地址、模型名和 Key，点“测试连接”，变绿就行。什么都不用装，模型要能看图。
-   - **本机**：装好 [Ollama](https://ollama.com)，运行ollama。要求本地安装好模型。
+   - **本机**：现在仅支持 `qwen3.5:4b` 这个模型。装好 [Ollama](https://ollama.com)，打开命令提示符，运行 `ollama pull qwen3.5:4b`（约 3.3 GB，建议有 8 GB 显存）。
 3. 按 **F9**，框住要翻的文字，尽量只框文字。
 
 记住这几个就够用了：
